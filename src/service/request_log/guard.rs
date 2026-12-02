@@ -5,23 +5,91 @@
 //!
 //! - [`StreamGuard::finish`] 按终态补全后取走 `Option<RequestRow>`，**至多一次生效**
 //!   （幂等）：多个克隆各调一次只写一行；
-//! - `Drop`：若行仍未被取走（客户端中途断开、泵任务被中止），把 `aborted` 计数 +1
-//!   **并**经守卫持有的 `Weak<RequestLog>` 补写一行 `error_kind = "client_aborted"`。 写入走
-//!   `record`（零 I/O，只入队），不阻塞、不 panic；`Weak` 升级失败时只计数。
+//! - `Drop`：若行仍未被取走，按共享生命周期判定——自然终点之前中断则 `aborted` +1 并补写
+//!   `client_aborted`；自然终点之后仅补写 `client_closed_after_end`、不计数。 写入走 `record`（零
+//!   I/O，只入队），不阻塞、不 panic；`Weak` 升级失败时只计数。
 
 use {
-    super::store::{RequestLog, RequestRow, cache_input_tokens, now_secs, tokens_per_sec},
+    super::store::{RequestLog, RequestRow, cache_input_tokens, tokens_per_sec},
     crate::service::{llm_gateway::Usage, lock_recover::lock_or_recover},
-    std::sync::{
-        Arc,
-        Mutex,
-        Weak,
-        atomic::{AtomicU64, Ordering},
+    std::{
+        sync::{
+            Arc,
+            Mutex,
+            Weak,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        time::Instant,
     },
 };
 
-/// 客户端中途断开（未 finish）时补写行的错误分类。
+/// 客户端在自然终点之前中途断开（未 finish）时补写行的错误分类。
 pub const CLIENT_ABORTED_KIND: &str = "client_aborted";
+
+/// 自然终点之后响应体才被丢弃、且收尾被硬兜底回收时的错误分类。
+///
+/// 它表示「客户端已收到完整响应」，因此 SHALL NOT 计入 `requests_aborted`，
+/// 也不得再以 [`CLIENT_ABORTED_KIND`] 呈现。
+pub const CLIENT_CLOSED_AFTER_END_KIND: &str = "client_closed_after_end";
+
+/// 流生命周期共享位：泵任务写、请求守卫读。
+///
+/// 收尾竞态的根因是「行是否被 `finish` 取走」无法区分「正常收尾」与「中断」，
+/// 本结构补上两个事实：
+/// - [`Self::mark_natural_end`]：协议终端帧已成功下发，或上游干净 EOF；
+/// - [`Self::mark_downstream_closed`]：SSE 响应体被下游丢弃（连接关闭）。
+///
+/// `started` 为请求起始时刻，供兜底行计算**真实毫秒**耗时（旧实现按整秒截断）。
+#[derive(Debug)]
+pub struct StreamLifecycle {
+    natural_end: AtomicBool,
+    downstream_closed: AtomicBool,
+    started: Instant,
+}
+
+impl Default for StreamLifecycle {
+    fn default() -> Self { Self::new() }
+}
+
+impl StreamLifecycle {
+    /// 以当前时刻为起始建生命周期（单测/缺省装配用）。
+    pub fn new() -> Self {
+        Self {
+            natural_end: AtomicBool::new(false),
+            downstream_closed: AtomicBool::new(false),
+            started: Instant::now(),
+        }
+    }
+
+    /// 以请求起始时刻建生命周期（生产装配点，保证耗时口径准确）。
+    pub fn new_at(started: Instant) -> Self {
+        Self {
+            natural_end: AtomicBool::new(false),
+            downstream_closed: AtomicBool::new(false),
+            started,
+        }
+    }
+
+    /// 标记已到达自然终点（终端帧成功下行或上游干净 EOF）。
+    pub fn mark_natural_end(&self) { self.natural_end.store(true, Ordering::Release); }
+
+    /// 已到达自然终点。
+    pub fn natural_end(&self) -> bool { self.natural_end.load(Ordering::Acquire) }
+
+    /// 标记响应体已被下游丢弃（连接关闭）。
+    pub fn mark_downstream_closed(&self) { self.downstream_closed.store(true, Ordering::Release); }
+
+    /// 下游已关闭（响应体被 drop）。
+    pub fn downstream_closed(&self) -> bool { self.downstream_closed.load(Ordering::Acquire) }
+
+    /// 客户端在自然终点之前断开。
+    pub fn client_aborted(&self) -> bool { self.downstream_closed() && !self.natural_end() }
+
+    /// 请求起始至今的真实毫秒。
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(0)
+    }
+}
 
 /// 流式终态数据：由泵任务在真终态处一次性填充，交 [`StreamGuard::finish`] 记账。
 ///
@@ -99,6 +167,8 @@ pub struct StreamGuard {
     aborted: Arc<AtomicU64>,
     /// 补写中断行用的弱引用（不延长 `RequestLog` 生命周期）。
     log: Weak<RequestLog>,
+    /// 与泵任务共享的终止/关闭事实（`Drop` 判定依据）。
+    lifecycle: Arc<StreamLifecycle>,
 }
 
 impl std::fmt::Debug for StreamGuard {
@@ -117,10 +187,21 @@ impl StreamGuard {
 
     /// 生产装配点：共享 `aborted` 计数并持日志实例的弱引用（`Drop` 补写中断行）。
     pub fn with_log(row: RequestRow, aborted: Arc<AtomicU64>, log: Weak<RequestLog>) -> Self {
+        Self::with_lifecycle(row, aborted, log, Arc::new(StreamLifecycle::new()))
+    }
+
+    /// 全量装配：额外共享泵任务写入的生命周期位（生产流式路径使用）。
+    pub fn with_lifecycle(
+        row: RequestRow,
+        aborted: Arc<AtomicU64>,
+        log: Weak<RequestLog>,
+        lifecycle: Arc<StreamLifecycle>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Some(row))),
             aborted,
             log,
+            lifecycle,
         }
     }
 
@@ -139,18 +220,18 @@ impl StreamGuard {
     /// 放弃计数（`/_admin/metrics` 的 `requests_aborted` 来源）。
     pub fn aborted_count(&self) -> u64 { self.aborted.load(Ordering::Relaxed) }
 
+    /// 记录一次真实中断（`finish` 路径识别到终端前下游关闭时调用，至多一次）。
+    pub fn note_aborted(&self) { self.aborted.fetch_add(1, Ordering::Relaxed); }
+
     /// 取走未完成的待写行（`Drop` 专用：命中即 `finish` 从未生效）。
     fn take_unfinished(&self) -> Option<RequestRow> { lock_or_recover(self.inner.lock()).take() }
 }
 
-/// 中断行补全：保留请求级字段，清状态并以「行创建时刻 → 当前」折算延迟。
-fn client_aborted_row(mut row: RequestRow) -> RequestRow {
-    let now = now_secs();
-    row.error_kind = Some(CLIENT_ABORTED_KIND.to_string());
+/// 未完成行补全：保留请求级字段，清状态并落真实毫秒耗时。
+fn unfinished_row(mut row: RequestRow, kind: &str, latency_ms: u64) -> RequestRow {
+    row.error_kind = Some(kind.to_string());
     row.status = None;
-    row.latency_ms = u64::try_from(now.saturating_sub(row.ts_secs))
-        .unwrap_or(0)
-        .saturating_mul(1_000);
+    row.latency_ms = latency_ms;
     // 中断行保留已测得的第一帧时延，`tps` 按样本延迟重算（窗口内无输出则 NULL）。
     row.tps = tokens_per_sec(row.completion_tokens, row.latency_ms, row.ttft_ms);
     row
@@ -164,9 +245,16 @@ impl Drop for StreamGuard {
         let Some(row) = self.take_unfinished() else {
             return;
         };
-        self.aborted.fetch_add(1, Ordering::Relaxed);
+        let latency_ms = self.lifecycle.elapsed_ms();
+        // 自然终点之后才关闭连接：不是客户端中断，不计数。
+        let kind = if self.lifecycle.natural_end() {
+            CLIENT_CLOSED_AFTER_END_KIND
+        } else {
+            self.aborted.fetch_add(1, Ordering::Relaxed);
+            CLIENT_ABORTED_KIND
+        };
         match self.log.upgrade() {
-            Some(log) => log.record(client_aborted_row(row)),
+            Some(log) => log.record(unfinished_row(row, kind, latency_ms)),
             None => {
                 tracing::warn!(
                     "流式请求行未被 finish 落库，且日志存储已释放（只计 aborted，不写行）"

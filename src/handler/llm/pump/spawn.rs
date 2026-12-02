@@ -28,8 +28,7 @@ pub fn spawn_stream_pump(
             setup::PumpLoopState,
             crate::service::sse::SseParser,
         ) = setup::setup(ctx, tx);
-        let transport_error =
-            event_loop::run_pump(&mut upstream, &mut parser, &mut state, &env).await;
-        finish::finish(&env, state, &mut parser, transport_error).await
+        let end = event_loop::run_pump(&mut upstream, &mut parser, &mut state, &env).await;
+        finish::finish(&env, state, &mut parser, end).await
     })
 }

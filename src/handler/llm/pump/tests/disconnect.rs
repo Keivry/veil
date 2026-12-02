@@ -152,3 +152,66 @@ async fn disconnect_terminal_exactly_once() {
     );
     server2.abort();
 }
+
+#[tokio::test]
+async fn responses_error_send_failure_records_client_aborted() {
+    use crate::{
+        handler::llm::trace::{RequestTrace, StreamLog},
+        service::request_log::{RequestFilter, RequestLog, StreamLifecycle},
+    };
+
+    let sse = b"data: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}\n\n".to_vec();
+    let (url, server) = loopback_server(200, "text/event-stream", sse).await;
+    let upstream = reqwest::Client::new()
+        .get(&url)
+        .send()
+        .await
+        .expect("回环上游须可达");
+    let (scope, vault, detector) = fresh_arcs();
+    let mut ctx = pump_ctx(Protocol::Responses, scope, vault, detector);
+    let dir = std::env::temp_dir().join(format!(
+        "veil-abort-row-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).ok();
+    let log = Arc::new(RequestLog::new(dir.join("metrics.sqlite"), true, 0));
+    let lifecycle = Arc::new(StreamLifecycle::new());
+    ctx.stream_log = Some(StreamLog {
+        guard: log.stream_guard_with_lifecycle(
+            RequestTrace::new(
+                "req-responses-abort".to_string(),
+                Protocol::Responses,
+                None,
+                false,
+                std::time::Instant::now(),
+            )
+            .into_row(),
+            Arc::clone(&lifecycle),
+        ),
+        request_log: Arc::clone(&log),
+        upstream_status: 200,
+        lifecycle,
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(1);
+    drop(rx);
+    let handle = spawn_stream_pump(upstream, tx, ctx);
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("下游已关闭时泵须收尾")
+        .expect("泵任务不得 panic");
+    log.flush_blocking().expect("刷盘");
+    let page = log.query(&RequestFilter::default()).expect("查询");
+    assert_eq!(page.total, 1, "须落一行");
+    assert_eq!(
+        page.rows[0].error_kind.as_deref(),
+        Some("client_aborted"),
+        "Responses error 合成帧发送失败须记中断"
+    );
+    assert_eq!(log.aborted_total(), 1);
+    server.abort();
+    std::fs::remove_dir_all(&dir).ok();
+}

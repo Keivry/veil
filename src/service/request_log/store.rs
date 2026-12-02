@@ -15,7 +15,7 @@
 //! 生产路径禁止 `unwrap`/`expect`，失败一律 `anyhow::Result` 或计数。
 
 use {
-    super::guard::StreamGuard,
+    super::guard::{StreamGuard, StreamLifecycle},
     crate::{
         fs_perm::{ensure_0600, open_wal},
         service::lock_recover::lock_or_recover,
@@ -255,7 +255,21 @@ impl RequestLog {
     /// 为流式请求建守卫（共享本实例的 `aborted` 计数，并持 `Weak` 以便
     /// `Drop` 时把中断行写回队列）。
     pub fn stream_guard(self: &Arc<Self>, row: RequestRow) -> StreamGuard {
-        StreamGuard::with_log(row, Arc::clone(&self.aborted), Arc::downgrade(self))
+        self.stream_guard_with_lifecycle(row, Arc::new(StreamLifecycle::new()))
+    }
+
+    /// 为流式请求建守卫，并共享泵任务写入的生命周期位（生产流式路径）。
+    pub fn stream_guard_with_lifecycle(
+        self: &Arc<Self>,
+        row: RequestRow,
+        lifecycle: Arc<StreamLifecycle>,
+    ) -> StreamGuard {
+        StreamGuard::with_lifecycle(
+            row,
+            Arc::clone(&self.aborted),
+            Arc::downgrade(self),
+            lifecycle,
+        )
     }
 
     /// 入队（零 I/O）：满 [`REQUEST_QUEUE_CAP`] 时丢最旧并计 `dropped`。

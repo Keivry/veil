@@ -408,7 +408,13 @@ async fn build_sse_response_passes_upstream_2xx_status() {
         let pump = tokio::spawn(async {
             std::future::pending::<crate::handler::llm::pump::PumpOutcome>().await
         });
-        let resp = build_sse_response(rx, false, pump, code);
+        let resp = build_sse_response(
+            rx,
+            false,
+            pump,
+            code,
+            std::sync::Arc::new(crate::service::request_log::StreamLifecycle::new()),
+        );
         assert_eq!(resp.status(), code, "下游须携带上游 2xx 原状态码");
     }
 }
@@ -588,4 +594,43 @@ fn anthropic_message_start_predicate() {
             "非 message_start 事件须返回假: {other}"
         );
     }
+}
+
+#[tokio::test]
+async fn dropped_body_allows_pump_to_finish_instead_of_immediate_abort() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let lifecycle = Arc::new(crate::service::request_log::StreamLifecycle::new());
+    lifecycle.mark_natural_end();
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_task = Arc::clone(&finished);
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(1);
+    let pump = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        finished_task.store(true, Ordering::Release);
+        drop(tx);
+        crate::handler::llm::pump::PumpOutcome {
+            forwarded: 1,
+            block_injected: false,
+            terminal_injected: false,
+            blocked_index: None,
+        }
+    });
+    let resp = build_sse_response(
+        rx,
+        false,
+        pump,
+        axum::http::StatusCode::OK,
+        Arc::clone(&lifecycle),
+    );
+    drop(resp);
+    assert!(lifecycle.downstream_closed(), "响应体 drop 须标记下游关闭");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        finished.load(Ordering::Acquire),
+        "泵任务不应被同步 abort，应获得收尾窗口"
+    );
 }

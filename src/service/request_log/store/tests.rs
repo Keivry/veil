@@ -8,8 +8,17 @@ fn file_len_redline() {
 
 use {
     super::{schema::is_duplicate_column_error, *},
-    crate::service::request_log::{CLIENT_ABORTED_KIND, SessionScope, StreamGuard, StreamOutcome},
-    std::sync::atomic::Ordering,
+    crate::service::request_log::{
+        CLIENT_ABORTED_KIND,
+        SessionScope,
+        StreamGuard,
+        StreamLifecycle,
+        StreamOutcome,
+    },
+    std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    },
 };
 
 fn temp_db(tag: &str) -> PathBuf {
@@ -416,8 +425,12 @@ fn guard_records_one_row_per_finished_stream() {
 fn guard_without_finish_writes_one_client_aborted_row() {
     let log = Arc::new(RequestLog::new(temp_db("guard-abort"), true, 0));
     let before = now_secs();
+    let lifecycle = Arc::new(StreamLifecycle::new_at(
+        Instant::now() - Duration::from_millis(7_000),
+    ));
     {
-        let _guard = log.stream_guard(row_at(before - 7, "dropped", true));
+        let _guard =
+            log.stream_guard_with_lifecycle(row_at(before - 7, "dropped", true), lifecycle);
     }
     log.flush_blocking().expect("刷盘");
     let page = log.query(&RequestFilter::default()).expect("查询须成功");
@@ -427,8 +440,8 @@ fn guard_without_finish_writes_one_client_aborted_row() {
     assert_eq!(row.status, None);
     assert_eq!(row.model, "dropped");
     assert!(
-        row.latency_ms >= 7_000,
-        "延迟须按 now - ts_secs 折算为毫秒: {}",
+        row.latency_ms >= 7_000 && row.latency_ms < 60_000,
+        "耗时须为真实毫秒: {}",
         row.latency_ms
     );
     assert_eq!(log.aborted_total(), 1);

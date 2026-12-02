@@ -60,6 +60,8 @@ pub(super) struct TerminalCtx<'a> {
     pub audit_pending: &'a PendingApprovals,
     /// 首 token 时延采样（收尾滞留帧/合成帧同样可能是首帧）。
     pub ttft: &'a TtftTracker,
+    /// 与守卫/响应体共享的生命周期位：收尾发送成功即自然终点，失败即下游关闭。
+    pub lifecycle: &'a crate::service::request_log::StreamLifecycle,
 }
 
 pub(super) async fn finalize(ctx: TerminalCtx<'_>) -> Option<u32> {
@@ -88,6 +90,7 @@ pub(super) async fn finalize(ctx: TerminalCtx<'_>) -> Option<u32> {
         approval_whitelist,
         audit_pending,
         ttft,
+        lifecycle,
     } = ctx;
 
     // 截断未完成 tool 分片信息（清除前捕获，供审计/告警；不含参数明文）。
@@ -184,8 +187,15 @@ pub(super) async fn finalize(ctx: TerminalCtx<'_>) -> Option<u32> {
                 responses_seq_cursor,
                 None,
             ) {
+                let mut delivered = true;
                 for f in frames {
-                    let _ = pump_tx.send(f).await;
+                    if pump_tx.send(f).await.is_err() {
+                        delivered = false;
+                        lifecycle.mark_downstream_closed();
+                    }
+                }
+                if delivered {
+                    lifecycle.mark_natural_end();
                 }
                 terminator.commit(meta, kind, true, true);
             } else {
@@ -283,6 +293,11 @@ pub(super) async fn finalize(ctx: TerminalCtx<'_>) -> Option<u32> {
         let sent = pump_tx.send(std::mem::take(agg)).await.is_ok();
         if sent {
             ttft.note_sent();
+            if terminator.terminal_sent() {
+                lifecycle.mark_natural_end();
+            }
+        } else {
+            lifecycle.mark_downstream_closed();
         }
         *forwarded += 1;
         terminator.note_frame_sent();
@@ -321,6 +336,11 @@ pub(super) async fn finalize(ctx: TerminalCtx<'_>) -> Option<u32> {
                 }
                 if pump_tx.send(std::mem::take(agg)).await.is_ok() {
                     ttft.note_sent();
+                    if terminator.terminal_sent() {
+                        lifecycle.mark_natural_end();
+                    }
+                } else {
+                    lifecycle.mark_downstream_closed();
                 }
                 terminator.note_frame_sent();
             }
@@ -365,6 +385,9 @@ pub(super) async fn finalize(ctx: TerminalCtx<'_>) -> Option<u32> {
             // `delivered` 须以终端帧集非空为准，不用 `mid.forwarded`（其含
             // `flush_pre_terminal` 滞留帧，非终端帧）。
             let delivered = !frames.is_empty() && mid.terminal_sent;
+            if delivered {
+                lifecycle.mark_natural_end();
+            }
             terminator.commit(meta, kind, mid.terminal_sent, delivered);
         }
     }
@@ -394,8 +417,15 @@ pub(super) async fn finalize(ctx: TerminalCtx<'_>) -> Option<u32> {
                     let _ = set_truncated(meta, protocol, mode, Some(metrics));
                 }
             } else {
+                let mut delivered = true;
                 for f in frames {
-                    let _ = pump_tx.send(f).await;
+                    if pump_tx.send(f).await.is_err() {
+                        delivered = false;
+                        lifecycle.mark_downstream_closed();
+                    }
+                }
+                if delivered {
+                    lifecycle.mark_natural_end();
                 }
                 terminator.commit(meta, kind, true, true);
                 if let Some(mode) = truncated {

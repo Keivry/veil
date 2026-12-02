@@ -21,7 +21,14 @@ use {
         audit::log::sanitize_for_log,
         llm_gateway::{Protocol, Usage, is_passthrough},
         metrics::normalize_model,
-        request_log::{RequestLog, RequestRow, StreamGuard, cache_input_tokens, session_digest},
+        request_log::{
+            RequestLog,
+            RequestRow,
+            StreamGuard,
+            StreamLifecycle,
+            cache_input_tokens,
+            session_digest,
+        },
         session_identity::{SessionIdentity, SessionScope, SessionSource},
     },
     serde_json::Value,
@@ -126,6 +133,8 @@ pub struct StreamLog {
     pub request_log: Arc<RequestLog>,
     /// 真实上游状态码（成功 2xx、上游 5xx 照抄、fetch 失败 502）。
     pub upstream_status: u16,
+    /// 与守卫、泵任务、响应体共享的生命周期位。
+    pub lifecycle: Arc<StreamLifecycle>,
 }
 
 /// 请求级追踪快照（`req_start` 之后、`resolve_target` 之前创建）。

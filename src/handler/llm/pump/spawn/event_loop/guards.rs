@@ -118,6 +118,13 @@ pub(super) async fn apply_pre_emit_guards(
                     state
                         .terminator
                         .commit(&mut state.meta, kind, terminal_ok, terminal_ok);
+                    // 合成终端成功即自然终点；发送失败则交共享关闭位，避免
+                    // `run_pump` 的干净退出把它掩盖成正常完成。
+                    if terminal_ok {
+                        env.lifecycle.mark_natural_end();
+                    } else if env.pump_tx.is_closed() {
+                        env.lifecycle.mark_downstream_closed();
+                    }
                     // 观测与终端帧位解耦——`commit` 后无条件落截断观测
                     //（下游早断时观测仍落，不低于一次）；`set_truncated` 自带
                     // Responses-only 守卫，调用点不重复协议门控。

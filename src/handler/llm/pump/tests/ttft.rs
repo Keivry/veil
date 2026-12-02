@@ -9,7 +9,7 @@ use {
         },
         service::{
             llm_gateway::{GatewayMetrics, Protocol},
-            request_log::{RequestFilter, RequestLog, RequestRow},
+            request_log::{RequestFilter, RequestLog, RequestRow, StreamLifecycle},
         },
     },
     std::{sync::Arc, time::Instant},
@@ -129,8 +129,9 @@ async fn only_row_after_stream(sse: &[u8]) -> RequestRow {
     let log = Arc::new(RequestLog::new(path.clone(), true, 0));
     let (scope, vault, detector) = fresh_arcs();
     let mut ctx = pump_ctx(Protocol::Chat, scope, vault, detector);
+    let lifecycle = Arc::new(StreamLifecycle::new());
     ctx.stream_log = Some(StreamLog {
-        guard: log.stream_guard(
+        guard: log.stream_guard_with_lifecycle(
             RequestTrace::new(
                 "req-ttft".to_string(),
                 Protocol::Chat,
@@ -139,9 +140,11 @@ async fn only_row_after_stream(sse: &[u8]) -> RequestRow {
                 Instant::now(),
             )
             .into_row(),
+            Arc::clone(&lifecycle),
         ),
         request_log: Arc::clone(&log),
         upstream_status: 200,
+        lifecycle,
     });
     let (url, server) = loopback_server(200, "text/event-stream", sse.to_vec()).await;
     let upstream = reqwest::Client::new()

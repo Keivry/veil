@@ -86,8 +86,16 @@ pub(super) async fn apply_reject_block(
         state.responses_seq_cursor,
         Some(&env.metrics),
     ) {
+        let mut delivered = true;
         for f in frames {
-            let _ = env.pump_tx.send(f).await;
+            if env.pump_tx.send(f).await.is_err() {
+                delivered = false;
+            }
+        }
+        if delivered {
+            env.lifecycle.mark_natural_end();
+        } else {
+            env.lifecycle.mark_downstream_closed();
         }
         state.terminator.commit(&mut state.meta, kind, true, true);
     }

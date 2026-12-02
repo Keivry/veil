@@ -596,7 +596,13 @@ async fn responses_incomplete_passthrough() {
 async fn sse_response_builder_headers_compliant() {
     let (_tx, rx) = tokio::sync::mpsc::channel::<String>(64);
     let pump = tokio::spawn(async { std::future::pending::<PumpOutcome>().await });
-    let resp = build_sse_response(rx, true, pump, StatusCode::OK);
+    let resp = build_sse_response(
+        rx,
+        true,
+        pump,
+        StatusCode::OK,
+        std::sync::Arc::new(crate::service::request_log::StreamLifecycle::new()),
+    );
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers()

@@ -57,6 +57,15 @@ pub(super) enum EventFlow {
     BreakFor,
 }
 
+/// 主循环退出原因：收尾据此区分正常结束与下游中断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PumpEnd {
+    /// 上游 `chunk()` 失败或 SSE 硬限 fail-closed。
+    pub transport_error: bool,
+    /// 下游发送失败（客户端在自然终点前关闭）。
+    pub downstream_abort: bool,
+}
+
 /// SSE 出口信封重建——在既有 `event:` 重放基础上补齐解析侧已保留的
 /// `id:`（last-event-id，空值不透出）与合法整数 `retry:`，与 `data:` 同块写。
 fn envelope_prefix(ev: &SseEvent) -> String {
@@ -129,13 +138,12 @@ async fn release_carry_residual(state: &mut PumpLoopState, env: &PumpEnv) {
 }
 
 /// 主循环薄层——读取上游 chunk、喂入解析器并按事件驱动 [`handle_event`]。
-/// 返回是否为传输错误（供收尾按断流终端策略处置）。
 pub(super) async fn run_pump(
     upstream: &mut reqwest::Response,
     parser: &mut SseParser,
     state: &mut PumpLoopState,
     env: &PumpEnv,
-) -> bool {
+) -> PumpEnd {
     let mut received_bytes: usize = 0;
     let mut transport_error = false;
     // 下游断开（`handle_event` 发送失败返回 `BreakFor`）须中止上游读取
@@ -198,8 +206,15 @@ pub(super) async fn run_pump(
             received_bytes,
             "客户端断开：中止上游读取并回收泵任务（不再拉取 chunk）"
         );
+    } else if !transport_error && !env.pump_tx.is_closed() {
+        // 干净结束（上游 EOF 或已见终端）：下游接收端仍存活才记为自然终点，
+        // 避免「客户端已断开、上游恰好干净收尾」把真实中断掩盖成成功。
+        env.lifecycle.mark_natural_end();
     }
-    transport_error
+    PumpEnd {
+        transport_error,
+        downstream_abort,
+    }
 }
 
 /// 单事件处理（原 `spawn_stream_pump` 循环体搬移，分支/顺序/等待点不变）。
@@ -728,6 +743,10 @@ pub(super) async fn handle_event(
         }
         if env.pump_tx.send(out).await.is_err() {
             return EventFlow::BreakFor;
+        }
+        // 终端帧成功下行即自然终点，之后客户端关闭不构成中断。
+        if state.terminator.terminal_sent() {
+            env.lifecycle.mark_natural_end();
         }
         // 发送成功即客户端已收到本批帧：若其中含首个内容帧，此刻定格 TTFT。
         env.ttft.note_sent();

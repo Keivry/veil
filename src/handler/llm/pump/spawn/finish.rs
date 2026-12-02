@@ -3,12 +3,13 @@
 use {
     super::{
         super::{PumpOutcome, event::now_secs},
+        event_loop::PumpEnd,
         setup::{PumpEnv, PumpLoopState},
         terminal::{self, TerminalCtx},
     },
     crate::service::{
         metrics::ChatRecord,
-        request_log::StreamOutcome,
+        request_log::{CLIENT_ABORTED_KIND, StreamOutcome},
         sse::{SseParser, TruncatedMode},
     },
     std::sync::atomic::Ordering,
@@ -19,8 +20,9 @@ pub(super) async fn finish(
     env: &PumpEnv,
     mut state: PumpLoopState,
     parser: &mut SseParser,
-    transport_error: bool,
+    end: PumpEnd,
 ) -> PumpOutcome {
+    let transport_error = end.transport_error;
     let blocked_index = terminal::finalize(TerminalCtx {
         protocol: env.protocol,
         conv_id: &state.conv_id,
@@ -46,6 +48,7 @@ pub(super) async fn finish(
         approval_whitelist: env.approval_whitelist.as_slice(),
         audit_pending: &env.audit_pending,
         ttft: &env.ttft,
+        lifecycle: &env.lifecycle,
     })
     .await;
     env.hold_gate.store(false, Ordering::Relaxed);
@@ -56,8 +59,14 @@ pub(super) async fn finish(
         .stream_log
         .as_ref()
         .map_or(200u16, |log| log.upstream_status);
-    let clean_completion =
-        !transport_error && state.meta.truncated_mode.is_none() && !state.audit_hold_overflow;
+    // 中断判定同时看泵内发送失败与共享关闭位：响应体先 drop `rx`、后 drop 回收
+    // 守卫，`send` 失败可能早于 `downstream_closed` 置位，单看共享位会漏判。
+    let client_aborted = !env.lifecycle.natural_end()
+        && (end.downstream_abort || env.lifecycle.downstream_closed() || env.pump_tx.is_closed());
+    let clean_completion = !transport_error
+        && !client_aborted
+        && state.meta.truncated_mode.is_none()
+        && !state.audit_hold_overflow;
     if clean_completion {
         state.capture.finish(
             env.resp_scope.as_ref(),
@@ -66,15 +75,16 @@ pub(super) async fn finish(
             &env.metrics,
         );
     }
-    let counted = env.admin_metrics.record_chat(ChatRecord {
-        protocol: env.protocol,
-        model: state.stream_model.as_deref().unwrap_or(""),
-        latency_ms: env.req_start.elapsed().as_millis() as u64,
-        usage: state.stream_usage.as_ref(),
-        truncated_mode: state.meta.truncated_mode.as_ref().map(|m| m.as_str()),
-        is_precise: env.sqlite_precise,
-        ts_secs: now_secs(),
-    });
+    let counted = !client_aborted
+        && env.admin_metrics.record_chat(ChatRecord {
+            protocol: env.protocol,
+            model: state.stream_model.as_deref().unwrap_or(""),
+            latency_ms: env.req_start.elapsed().as_millis() as u64,
+            usage: state.stream_usage.as_ref(),
+            truncated_mode: state.meta.truncated_mode.as_ref().map(|m| m.as_str()),
+            is_precise: env.sqlite_precise,
+            ts_secs: now_secs(),
+        });
     let tally = env.redaction_tally;
     env.admin_metrics.record_aux_counts_extended(
         env.protocol,
@@ -84,7 +94,7 @@ pub(super) async fn finish(
         tally.cred_hits,
         u64::from(state.terminator.audit_blocked()),
     );
-    record_request_row(env, &state, counted);
+    record_request_row(env, &state, counted, client_aborted);
     PumpOutcome {
         forwarded: state.forwarded,
         block_injected: state.terminator.block_injected(),
@@ -96,7 +106,7 @@ pub(super) async fn finish(
 /// 流式请求的「恰好一行」落点（design §1.2）：真实上游状态 + 终态字段一次补全，
 /// 由 [`StreamGuard::finish`] 取走待写行后交 `RequestLog::record`（幂等，只写一行）。
 /// `counted` 取 `record_chat` 返回值——与 KPI `requests` 按构造同集合（design §2）。
-fn record_request_row(env: &PumpEnv, state: &PumpLoopState, counted: bool) {
+fn record_request_row(env: &PumpEnv, state: &PumpLoopState, counted: bool, client_aborted: bool) {
     let Some(log) = env.stream_log.as_ref() else {
         return;
     };
@@ -105,23 +115,33 @@ fn record_request_row(env: &PumpEnv, state: &PumpLoopState, counted: bool) {
     // 上游 4xx/5xx 的真实状态分类优先（那才是根因）。
     let overflow_kind = state.audit_hold_overflow.then_some("audit_hold_overflow");
     let outcome = StreamOutcome {
-        status: Some(log.upstream_status),
+        // 中断行沿用既有契约：状态为空；正常行照抄上游状态。
+        status: (!client_aborted).then_some(log.upstream_status),
         error_kind: (log.upstream_status >= 400)
             .then_some("upstream_status")
-            .or(overflow_kind),
+            .or(overflow_kind)
+            .or(client_aborted.then_some(CLIENT_ABORTED_KIND)),
         upstream_id: state.stream_first_id.as_deref(),
         finish_reason: state.stream_finish_reason.as_deref(),
-        truncated_mode: state
-            .meta
-            .truncated_mode
-            .as_ref()
-            .map(TruncatedMode::as_str),
+        // 中断行与 Drop 兜底行对齐：客户端中断不是上游截断，不落截断观测。
+        truncated_mode: if client_aborted {
+            None
+        } else {
+            state
+                .meta
+                .truncated_mode
+                .as_ref()
+                .map(TruncatedMode::as_str)
+        },
         usage: state.stream_usage.as_ref(),
         latency_ms: Some(env.req_start.elapsed().as_millis() as u64),
         ttft_ms: env.ttft.first_ms(),
         counted_metrics: Some(counted),
     };
     if let Some(row) = log.guard.finish(&outcome) {
+        if client_aborted {
+            log.guard.note_aborted();
+        }
         log.request_log.record(row);
     }
 }

@@ -20,6 +20,7 @@ use {
             llm_gateway::{self, GatewayMetrics, Protocol},
             metrics::MetricsStore,
             redaction::{Scope, leaf::RedactionTally},
+            request_log::StreamLifecycle,
             sse::{Speed, SseParser, StreamMeta},
         },
     },
@@ -54,6 +55,8 @@ pub(super) struct PumpEnv {
     pub _keepalive: RequestKeepalive,
     /// 请求日志落行凭据（`None` = 单测直调泵，不落行）。
     pub stream_log: Option<crate::handler::llm::trace::StreamLog>,
+    /// 与守卫/响应体共享的生命周期位（自然终点判定）。
+    pub lifecycle: Arc<StreamLifecycle>,
     /// 首 token 时延采样（首个内容帧真正下行时定格）。
     pub ttft: TtftTracker,
 }
@@ -109,6 +112,10 @@ pub(super) fn setup(
         req_model,
         stream_log,
     } = ctx;
+    let lifecycle = stream_log.as_ref().map_or_else(
+        || Arc::new(StreamLifecycle::new()),
+        |log| Arc::clone(&log.lifecycle),
+    );
     let RequestCtx {
         protocol,
         scope: resp_scope,
@@ -174,6 +181,7 @@ pub(super) fn setup(
         redaction_tally,
         _keepalive: keepalive,
         stream_log,
+        lifecycle,
         ttft: TtftTracker::new(req_start),
     };
     (env, state, SseParser::with_hard_bytes(sse_frame_hard_bytes))

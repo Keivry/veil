@@ -1051,3 +1051,113 @@ async fn audit_hold_overflow_marks_error_kind_on_request_row() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn complete_stream_close_is_not_client_aborted() {
+    // 回归：客户端读完末帧后关闭连接，不得被误记为 client_aborted。
+    let sse = b"data: {\"id\":\"chatcmpl-x\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();
+    let (url, _captured, server) = capture_loopback_complete("text/event-stream", sse).await;
+    let (state, dir) = test_app_state(&[("LLM_UPSTREAM", url.as_str())]);
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(())
+        .expect("请求构造须成功");
+    let (mut parts, ()) = request.into_parts();
+    let resp = crate::handler::llm::dispatch::gateway_serve(
+        &state,
+        &mut parts,
+        "/v1/chat/completions",
+        br#"{"model":"m","stream":true,"messages":[]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("SSE 响应体须可读");
+    assert!(
+        String::from_utf8_lossy(&body).contains("[DONE]"),
+        "须读完终止帧"
+    );
+    drop(body);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let row = only_row(&state);
+    assert_eq!(
+        row.error_kind, None,
+        "完整收流不得标 client_aborted: {row:?}"
+    );
+    assert_eq!(state.request_log.aborted_total(), 0);
+    server.abort();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn midstream_disconnect_marks_client_aborted() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("回环监听须成功");
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().expect("回环地址须可读")
+    );
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                continue;
+            }
+            let frame = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n";
+            loop {
+                if sock.write_all(frame).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let (state, dir) = test_app_state(&[("LLM_UPSTREAM", url.as_str())]);
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(())
+        .expect("请求构造须成功");
+    let (mut parts, ()) = request.into_parts();
+    let resp = crate::handler::llm::dispatch::gateway_serve(
+        &state,
+        &mut parts,
+        "/v1/chat/completions",
+        br#"{"model":"m","stream":true,"messages":[]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let all = rows(&state);
+        if let Some(row) = all.first() {
+            assert_eq!(
+                row.error_kind.as_deref(),
+                Some("client_aborted"),
+                "中途断连须标 client_aborted: {row:?}"
+            );
+            assert_eq!(row.status, None);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "断连后请求行须在 3s 内落库"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.request_log.aborted_total(), 1);
+    server.abort();
+    std::fs::remove_dir_all(&dir).ok();
+}

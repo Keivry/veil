@@ -528,11 +528,17 @@ async fn serve_inner(
                 let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
                 // 不 detach 泵任务——JoinHandle 交响应体持有，客户端断开
                 // 时由响应体 drop 触发 abort 回收（避免上游连接与任务泄漏）。
+                let lifecycle = Arc::new(crate::service::request_log::StreamLifecycle::new_at(
+                    trace.req_start(),
+                ));
                 let mut pctx = pump_ctx();
                 pctx.stream_log = Some(StreamLog {
-                    guard: state.request_log.stream_guard(trace.into_row()),
+                    guard: state
+                        .request_log
+                        .stream_guard_with_lifecycle(trace.into_row(), Arc::clone(&lifecycle)),
                     request_log: state.request_log.clone(),
                     upstream_status: status_u16,
+                    lifecycle: Arc::clone(&lifecycle),
                 });
                 let pump = spawn_stream_pump(up, tx, pctx);
                 return Served::Streamed(build_sse_response(
@@ -540,6 +546,7 @@ async fn serve_inner(
                     rw.normalized_out,
                     pump,
                     upstream_status,
+                    lifecycle,
                 ));
             }
             Err(_) => {
@@ -576,10 +583,16 @@ async fn serve_inner(
             // 客户端未要求流但上游回 SSE，实际按流式收尾——行须标 `stream`。
             trace.mark_stream(true);
             let upstream_status = up.status();
+            let lifecycle = Arc::new(crate::service::request_log::StreamLifecycle::new_at(
+                trace.req_start(),
+            ));
             pctx.stream_log = Some(StreamLog {
-                guard: state.request_log.stream_guard(trace.into_row()),
+                guard: state
+                    .request_log
+                    .stream_guard_with_lifecycle(trace.into_row(), Arc::clone(&lifecycle)),
                 request_log: state.request_log.clone(),
                 upstream_status: upstream_status.as_u16(),
+                lifecycle: Arc::clone(&lifecycle),
             });
             let pump = spawn_stream_pump(up, tx, pctx);
             Served::Streamed(build_sse_response(
@@ -587,6 +600,7 @@ async fn serve_inner(
                 rw.normalized_out,
                 pump,
                 upstream_status,
+                lifecycle,
             ))
         }
     }

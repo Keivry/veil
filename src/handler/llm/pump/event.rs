@@ -5,6 +5,7 @@ use {
         json_walk::{jloads, strip_bom},
         llm_gateway::{self, GatewayMetrics, Protocol},
         redaction::leaf::{NORMALIZED_HEADER_NAME, NORMALIZED_HEADER_VALUE},
+        request_log::StreamLifecycle,
         sse::is_done_payload,
     },
     axum::{
@@ -13,28 +14,57 @@ use {
         response::{IntoResponse, Response},
     },
     serde_json::Value,
+    std::{sync::Arc, time::Duration},
 };
 
-/// 泵任务回收守卫——响应体（及其帧流）被 drop 时中止泵任务，避免
-/// `let _pump=` detach 后泵任务/上游连接泄漏；流正常消费完毕时 `abort` 为 no-op。
-struct PumpTaskGuard(tokio::task::JoinHandle<super::PumpOutcome>);
+/// 响应体 drop 后给泵任务完成 `finish` 落行的收尾窗口；超时才硬回收。
+const PUMP_FINISH_GRACE: Duration = Duration::from_secs(5);
+
+/// 泵任务回收守卫——响应体（及其帧流）被 drop 时先标记下游关闭并给泵任务
+/// 收尾窗口，避免在 `finish` 的 await 点误杀导致误报 `client_aborted`；
+/// 仅窗口超时才 `abort`，防止上游连接/任务泄漏。
+struct PumpTaskGuard {
+    handle: Option<tokio::task::JoinHandle<super::PumpOutcome>>,
+    lifecycle: Arc<StreamLifecycle>,
+}
 
 impl Drop for PumpTaskGuard {
-    fn drop(&mut self) { self.0.abort(); }
+    fn drop(&mut self) {
+        self.lifecycle.mark_downstream_closed();
+        let Some(mut handle) = self.handle.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            handle.abort();
+            return;
+        };
+        runtime.spawn(async move {
+            if tokio::time::timeout(PUMP_FINISH_GRACE, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        });
+    }
 }
 
 /// `build_sse_response`：把泵出的帧通道装成下游 SSE 响应，保留
 /// `x-veil-normalized` 声明与 `X-Accel-Buffering: no`。泵 `JoinHandle` 由响应体
-/// 持有（不 detach）：客户端断开致响应体 drop 时经 `PumpTaskGuard` 中止并回收。
-/// 状态码入参由调用方传上游 2xx 原状态，不再硬编码 `200`。
+/// 持有（不 detach）：客户端断开会先经生命周期位与收尾窗口让泵完成落行，
+/// 超时才硬回收。状态码入参由调用方传上游 2xx 原状态，不再硬编码 `200`。
 pub fn build_sse_response(
     rx: tokio::sync::mpsc::Receiver<String>,
     normalized_out: bool,
     pump: tokio::task::JoinHandle<super::PumpOutcome>,
     status: StatusCode,
+    lifecycle: Arc<StreamLifecycle>,
 ) -> Response {
     use bytes::Bytes;
-    let guard = PumpTaskGuard(pump);
+    let guard = PumpTaskGuard {
+        handle: Some(pump),
+        lifecycle,
+    };
     let stream = async_stream::stream! {
         let _guard = guard;
         let mut rx = rx;

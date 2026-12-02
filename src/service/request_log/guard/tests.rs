@@ -15,6 +15,7 @@ use {
     std::{
         path::{Path, PathBuf},
         sync::atomic::Ordering,
+        time::{Duration, Instant},
     },
 };
 
@@ -134,11 +135,11 @@ fn drop_without_finish_counts_aborted() {
 #[test]
 fn drop_without_finish_requeues_one_client_aborted_row() {
     let log = Arc::new(RequestLog::new(db_path("guard-abort-row"), true, 0));
-    let ts = 1_700_000_000;
+    let lifecycle = Arc::new(StreamLifecycle::new_at(
+        Instant::now() - Duration::from_millis(250),
+    ));
     {
-        let mut base = row();
-        base.ts_secs = ts;
-        let _guard = log.stream_guard(base);
+        let _guard = log.stream_guard_with_lifecycle(row(), Arc::clone(&lifecycle));
     }
     assert_eq!(log.pending_len(), 1, "未 finish 须恰补写一行");
     log.flush_blocking().expect("刷盘");
@@ -148,13 +149,41 @@ fn drop_without_finish_requeues_one_client_aborted_row() {
     assert_eq!(written.request_id, "req-1");
     assert_eq!(written.error_kind.as_deref(), Some(CLIENT_ABORTED_KIND));
     assert_eq!(written.status, None);
-    let expected = (now_secs() - ts).max(0) as u64 * 1_000;
     assert!(
-        written.latency_ms >= expected,
-        "延迟须按 now - ts_secs 折算毫秒: {} >= {expected}",
+        written.latency_ms >= 250 && written.latency_ms < 5_000,
+        "耗时须为真实毫秒: {}",
         written.latency_ms
     );
     assert_eq!(log.aborted_total(), 1);
+    std::fs::remove_dir_all(log.db_path().parent().unwrap_or(Path::new("/tmp"))).ok();
+}
+
+#[test]
+fn lifecycle_client_aborted_only_before_natural_end() {
+    let lifecycle = StreamLifecycle::new();
+    assert!(!lifecycle.client_aborted(), "尚未关闭不构成中断");
+    lifecycle.mark_downstream_closed();
+    assert!(lifecycle.client_aborted(), "终点前关闭即中断");
+    lifecycle.mark_natural_end();
+    assert!(!lifecycle.client_aborted(), "终点后关闭不算中断");
+}
+
+#[test]
+fn drop_after_natural_end_does_not_count_and_marks_after_end() {
+    let log = Arc::new(RequestLog::new(db_path("guard-after-end"), true, 0));
+    let lifecycle = Arc::new(StreamLifecycle::new());
+    lifecycle.mark_natural_end();
+    {
+        let _guard = log.stream_guard_with_lifecycle(row(), Arc::clone(&lifecycle));
+    }
+    assert_eq!(log.aborted_total(), 0, "自然终点后的回收不得计 aborted");
+    log.flush_blocking().expect("刷盘");
+    let page = log.query(&RequestFilter::default()).expect("查询");
+    assert_eq!(page.total, 1);
+    assert_eq!(
+        page.rows[0].error_kind.as_deref(),
+        Some(CLIENT_CLOSED_AFTER_END_KIND)
+    );
     std::fs::remove_dir_all(log.db_path().parent().unwrap_or(Path::new("/tmp"))).ok();
 }
 

@@ -3,7 +3,7 @@
 //! 三子模块单向依赖：
 //! - [`session`]：日志会话摘要（域分离 HMAC，纯函数，无 I/O）；身份优先级见
 //!   `service::session_identity`；
-//! - [`guard`]：流式请求的「恰好一行」守卫（`Drop` 补写 `client_aborted` 行并计数）；
+//! - [`guard`]：流式请求的「恰好一行」守卫（按共享生命周期判定中断并补写行/计数）；
 //! - [`store`]：有界队列 + 批量落库 + rollup 投影 + 分页查询 + 保留期。
 //!
 //! 与 `service::metrics` 同库（`data_dir/metrics.sqlite`）不同表；`counted_metrics`
@@ -15,7 +15,13 @@ pub mod store;
 
 pub use {
     crate::service::session_identity::{SessionScope, SessionSource},
-    guard::{CLIENT_ABORTED_KIND, StreamGuard, StreamOutcome},
+    guard::{
+        CLIENT_ABORTED_KIND,
+        CLIENT_CLOSED_AFTER_END_KIND,
+        StreamGuard,
+        StreamLifecycle,
+        StreamOutcome,
+    },
     session::{SESSION_ID_HEX_LEN, session_digest},
     store::{
         DEFAULT_LIMIT,
