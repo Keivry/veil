@@ -77,6 +77,7 @@ async fn stream_passthrough_responses_json_binds_and_keeps_bytes() {
         4096,
         &metrics,
         scope.as_ref(),
+        None,
     )
     .await;
     let status = resp.status();
@@ -125,6 +126,7 @@ async fn stream_passthrough_error_body_never_binds() {
         4096,
         &metrics,
         scope.as_ref(),
+        None,
     )
     .await;
     let _ = axum::body::to_bytes(resp.into_body(), usize::MAX)

@@ -59,6 +59,8 @@ pub(super) struct PumpEnv {
     pub lifecycle: Arc<StreamLifecycle>,
     /// 首 token 时延采样（首个内容帧真正下行时定格）。
     pub ttft: TtftTracker,
+    /// `$conversation-auto` 请求级完成守卫。
+    pub auto_guard: Option<crate::service::session_identity::AutoCompletionGuard>,
 }
 
 /// 循环可变状态（setup 构造，主循环与单事件处理共享）。
@@ -111,6 +113,7 @@ pub(super) fn setup(
         init_conv,
         req_model,
         stream_log,
+        auto_guard,
     } = ctx;
     let lifecycle = stream_log.as_ref().map_or_else(
         || Arc::new(StreamLifecycle::new()),
@@ -183,6 +186,7 @@ pub(super) fn setup(
         stream_log,
         lifecycle,
         ttft: TtftTracker::new(req_start),
+        auto_guard,
     };
     (env, state, SseParser::with_hard_bytes(sse_frame_hard_bytes))
 }

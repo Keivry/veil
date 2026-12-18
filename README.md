@@ -120,7 +120,7 @@ KDBX 库在首次取用后整库快照常驻内存，运行期改密、增删条
 
 上表即进程 env 的全部**读取面**（9 个具名变量），白名单之外的名字一律不读取、不生效。
 
-上表之外的概念**只由配置文件承载**：同名进程 env 置位不生效，其中列入迁移清单的项仅启动期告警、未列入者连告警都不产生。会话配置（`[session].headers` / `[session].alias_max_entries`）为纯文件专属概念、无 env 名；两个已删除的会话规范 env 名属例外——非空置位即启动期 fail-closed 拒启动并指名替代文件键（现状说明见 `docs/engineering-reference.md` §1 例外④）。
+上表之外的概念**只由配置文件承载**：同名进程 env 置位不生效，其中列入迁移清单的项仅启动期告警、未列入者连告警都不产生。会话配置（`[session].headers` / `[session].alias_max_entries` / `[session].auto_idle_secs` / `[session].auto_max_entries`）为纯文件专属概念、无 env 名；两个已删除的会话规范 env 名属例外——非空置位即启动期 fail-closed 拒启动并指名替代文件键（现状说明见 `docs/engineering-reference.md` §1 例外④）。
 
 五个密钥注入变量名（`MATRIX_ACCESS_TOKEN`、`OBSERVABILITY_ADMIN_TOKEN`、`VEILCTL_SECRET`、`VEILCTL_BINARY_HASH`、`PII_VALUE_SAMPLE_HMAC_KEY`）已冻结，不在改名之列。
 
@@ -147,6 +147,8 @@ KDBX 库在首次取用后整库快照常驻内存，运行期改密、增删条
 | `[pii_scope].mode` | `"request"` | 逐请求隔离；`"conversation"` 启用有界的会话级关联 |
 | `[session].headers` | `["x-veil-conversation-id", "x-opencode-session", "x-opencode-session-id"]` | **唯一**会话头链（文件专属，无 env 名）：有序，首个合法非空值胜出；非空、合法头名、归一后不重复；拒绝保留鉴权/传输头（含 `cookie`）与 `x-opencode-parent-session-id`/`x-session-affinity`/`x-session-id` |
 | `[session].alias_max_entries` | `1024` | 会话别名表容量（文件专属，无 env 名；按别名条目计，≥1）；每个 Responses 响应最多写 2 条，与 `[pii_scope].max_conversations` 解耦 |
+| `[session].auto_idle_secs` | `30` | 自动会话 id 空闲复用窗口（秒，文件专属，无 env 名；须 ≥1）；`$conversation-auto` 无锚点兜底在这一空闲窗口内复用同一 id，超过窗口后轮换 |
+| `[session].auto_max_entries` | `1024` | 自动会话状态表容量（文件专属，无 env 名；须 ≥1）；满时按最近使用淘汰最旧空闲条目，不淘汰在途 key |
 | `[llm].sse_frame_hard_bytes` | `8388608`（8MiB） | SSE 单帧/单行硬上限（字节，≥1）；超限 fail-closed 并按协议合成终止帧 |
 | `[audit].mode` | `"off"` | `"off"` / `"block"` / `"approve"`；`"approve"` 必须配 `[audit].approval_whitelist`；生产部署必须显式配置 `[audit].approval_whitelist` |
 | `[audit].approval_whitelist` | 空（不过滤） | 审批人 MXID 列表（精确匹配）；空白名单＝房间内任意成员可审批，Matrix 面启用时启动期打印不可被 `RUST_LOG` 抑制的告警；生产部署必须显式配置；同时约束 `lock`/`status`/`forget` 文本指令（非成员静默丢弃） |
@@ -156,6 +158,17 @@ KDBX 库在首次取用后整库快照常驻内存，运行期改密、增删条
 ### 配置文件（可选）
 
 `VEIL_CONFIG_FILE` 指向一份 TOML；不设置即零行为变化。文件缺失/语法错误/未知键/密钥文件权限不合规一律拒绝启动（fail-closed）。密钥类键建议继续走 env 注入。
+
+头值模板 `$conversation-auto` 为无会话锚点的下游客户端提供自动兜底，例如：
+```toml
+[session]
+auto_idle_secs = 30
+auto_max_entries = 1024
+
+[llm.targets.default.headers]
+CommandCode-Session-Id = "$conversation-auto"
+```
+该变量仅对对话协议且非 `redact_only` 生效，有客户端锚点时与 `$conversation` 同值；否则按直连 `ConnectInfo`（IP + TCP 源端口）+ 入口端口在内存中有界复用/轮换随机 id。自动 id 仅用于出站 header，不写入会话身份、PII 作用域、审计或请求日志会话键，也不记录完整 id。已知限制：TCP 源端口变化会拆分会话；keep-alive 连接上的独立会话在 `auto_idle_secs` 空闲窗口内会合并；前置代理后 `ConnectInfo` 为代理地址；重启丢失状态。完整语义见 `docs/engineering-reference.md`。
 
 ### 下游命令执行（可选）
 

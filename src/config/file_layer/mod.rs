@@ -252,7 +252,7 @@ const MAPPINGS: &[MappingDef] = &[
         "PII_SCOPE_MAX_CONVERSATIONS",
         &["PII_SCOPE_MAX_CONVERSATIONS"],
     ),
-    // ── session（2，文件专属标量键）──
+    // ── session（4，文件专属标量键）──
     MappingDef {
         key: "session.headers",
         target: MappingTarget::FileOnly,
@@ -261,6 +261,18 @@ const MAPPINGS: &[MappingDef] = &[
     },
     MappingDef {
         key: "session.alias_max_entries",
+        target: MappingTarget::FileOnly,
+        env_explicit_names: &[],
+        coercion: Coercion::Plain,
+    },
+    MappingDef {
+        key: "session.auto_idle_secs",
+        target: MappingTarget::FileOnly,
+        env_explicit_names: &[],
+        coercion: Coercion::Plain,
+    },
+    MappingDef {
+        key: "session.auto_max_entries",
         target: MappingTarget::FileOnly,
         env_explicit_names: &[],
         coercion: Coercion::Plain,
@@ -388,6 +400,8 @@ pub fn apply_config_file(env: &mut HashMap<String, String>) -> Result<FileLayerO
         .map(|section| super::env_parse::SessionFileConfig {
             headers: section.headers.clone(),
             alias_max_entries: section.alias_max_entries,
+            auto_idle_secs: section.auto_idle_secs,
+            auto_max_entries: section.auto_max_entries,
         });
     merge_entries(env, resolve_entries(&cfg)?);
     Ok(FileLayerOutcome {

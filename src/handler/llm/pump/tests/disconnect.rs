@@ -5,7 +5,16 @@ use {
     super::super::{StreamPumpCtx, spawn::spawn_stream_pump},
     crate::{
         handler::llm::tests::{collect_pump, fresh_arcs, loopback_server, pump_ctx},
-        service::{block_inject, llm_gateway::Protocol},
+        service::{
+            block_inject,
+            llm_gateway::{GatewayMetrics, Protocol},
+            session_identity::{
+                AutoCompletionGuard,
+                AutoRequestSlot,
+                ConversationAutoKey,
+                ConversationAutoRegistry,
+            },
+        },
     },
     std::{
         sync::{
@@ -214,4 +223,98 @@ async fn responses_error_send_failure_records_client_aborted() {
     assert_eq!(log.aborted_total(), 1);
     server.abort();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+fn auto_slot() -> (
+    Arc<ConversationAutoRegistry>,
+    Arc<AutoRequestSlot>,
+    ConversationAutoKey,
+) {
+    let registry = Arc::new(ConversationAutoRegistry::new(
+        30,
+        1024,
+        Arc::new(GatewayMetrics::default()),
+    ));
+    let key = ConversationAutoKey {
+        peer: "127.0.0.1:42001".parse().expect("地址合法"),
+        ingress_port: Some(8877),
+    };
+    let slot = Arc::new(AutoRequestSlot::new(registry.clone(), key));
+    (registry, slot, key)
+}
+
+#[tokio::test]
+async fn pump_normal_finish_completes_auto_guard() {
+    let (registry, slot, key) = auto_slot();
+    let guard = AutoCompletionGuard::new(Arc::clone(&slot));
+    let _id = slot.resolve().expect("首请求须生成 id");
+    assert_eq!(registry.in_flight_for(key), 1);
+    let sse =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+            .to_vec();
+    let (url, server) = loopback_server(200, "text/event-stream", sse).await;
+    let upstream = reqwest::Client::new()
+        .get(&url)
+        .send()
+        .await
+        .expect("回环上游须可达");
+    let mut ctx = chat_ctx();
+    ctx.auto_guard = Some(guard);
+    let (_outcome, _frames) = collect_pump(upstream, ctx).await;
+    assert_eq!(registry.in_flight_for(key), 0, "正常 finish 须完成守卫");
+    let next = Arc::new(AutoRequestSlot::new(registry.clone(), key));
+    let next_guard = AutoCompletionGuard::new(Arc::clone(&next));
+    assert!(next.resolve().is_some(), "完成后窗口内须可复用");
+    assert_eq!(registry.in_flight_for(key), 1, "旧守卫不得重复扣减");
+    next_guard.complete();
+    assert_eq!(registry.in_flight_for(key), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn pump_client_abort_completes_auto_guard() {
+    let (registry, slot, key) = auto_slot();
+    let guard = AutoCompletionGuard::new(Arc::clone(&slot));
+    let _id = slot.resolve().expect("首请求须生成 id");
+    let (url, server, _closed) = infinite_sse_server().await;
+    let upstream = reqwest::Client::new()
+        .get(&url)
+        .send()
+        .await
+        .expect("回环上游须可达");
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let mut ctx = chat_ctx();
+    ctx.auto_guard = Some(guard);
+    let handle = spawn_stream_pump(upstream, tx, ctx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(rx);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("断连后泵任务须结束");
+    assert!(outcome.is_ok(), "泵任务不得 panic");
+    assert_eq!(registry.in_flight_for(key), 0, "客户端中断须完成守卫");
+    server.abort();
+}
+
+#[tokio::test]
+async fn pump_abort_drop_fallback_completes_auto_guard() {
+    let (registry, slot, key) = auto_slot();
+    let guard = AutoCompletionGuard::new(Arc::clone(&slot));
+    let _id = slot.resolve().expect("首请求须生成 id");
+    let (url, server, _closed) = infinite_sse_server().await;
+    let upstream = reqwest::Client::new()
+        .get(&url)
+        .send()
+        .await
+        .expect("回环上游须可达");
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let mut ctx = chat_ctx();
+    ctx.auto_guard = Some(guard);
+    let handle = spawn_stream_pump(upstream, tx, ctx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.abort();
+    let _ = handle.await;
+    assert_eq!(registry.in_flight_for(key), 0, "abort Drop 兜底须完成守卫");
+    drop(rx);
+    server.abort();
 }

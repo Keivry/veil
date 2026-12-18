@@ -255,6 +255,8 @@ max_conversations = 2048
 [session]
 headers = ["x-client-session", "x-opencode-session"]
 alias_max_entries = 2048
+auto_idle_secs = 45
+auto_max_entries = 2048
 
 [llm]
 default_upstream = "http://127.0.0.1:11434"
@@ -278,8 +280,8 @@ enabled = false
 block_wait = false
 "#;
 
-/// `FileConfig` 可声明键集（MAPPINGS 48 + 文件专属键根 3 = 51）。
-const EXPECTED_KEYS: [&str; 51] = [
+/// `FileConfig` 可声明键集（MAPPINGS 50 + 文件专属键根 3 = 53）。
+const EXPECTED_KEYS: [&str; 53] = [
     "server.surface_mode",
     "server",
     "admin.enabled",
@@ -322,6 +324,8 @@ const EXPECTED_KEYS: [&str; 51] = [
     "pii_scope.max_conversations",
     "session.headers",
     "session.alias_max_entries",
+    "session.auto_idle_secs",
+    "session.auto_max_entries",
     "llm.default_upstream",
     "llm.timeout_secs",
     "llm.pool_max_idle_per_host",
@@ -549,7 +553,7 @@ fn mapping_table_locked_to_schema_and_canonical_list() {
         .collect();
     mapping_keys.sort();
     assert_eq!(mapping_keys, expected, "封闭映射表键集须与规范清单逐项相等");
-    assert_eq!(MAPPINGS.len(), 48, "封闭映射表须恰 48 行");
+    assert_eq!(MAPPINGS.len(), 50, "封闭映射表须恰 50 行");
 
     let mut resolved_keys: Vec<String> = resolve_entries(&cfg)
         .expect("最大样例须可解析为条目")
@@ -650,6 +654,7 @@ fn resolve_coerces_scalar_types() {
         "[redaction]\nenabled = true\nfuzzy_restore = false\n\
          [pii_scope]\nttl_secs = 1800\n\
          [session]\nheaders = [\"x-client-session\"]\nalias_max_entries = 2048\n\
+         auto_idle_secs = 45\nauto_max_entries = 2048\n\
          [audit]\napproval_whitelist = [\"@a:example.com\", \"@b:example.com\"]\n\
          [storage]\ndata_dir = \"/srv/veil\"\n",
     )
@@ -659,6 +664,8 @@ fn resolve_coerces_scalar_types() {
     assert_eq!(resolved_value(&cfg, "pii_scope.ttl_secs"), "1800");
     assert_eq!(resolved_value(&cfg, "session.headers"), "x-client-session");
     assert_eq!(resolved_value(&cfg, "session.alias_max_entries"), "2048");
+    assert_eq!(resolved_value(&cfg, "session.auto_idle_secs"), "45");
+    assert_eq!(resolved_value(&cfg, "session.auto_max_entries"), "2048");
     assert_eq!(
         resolved_value(&cfg, "audit.approval_whitelist"),
         "@a:example.com,@b:example.com"
@@ -882,6 +889,16 @@ fn session_alias_capacity_is_independent_of_max_conversations() {
             .map(|name| (*name).to_string())
             .collect::<Vec<_>>(),
         "未声明 [session] 时取默认链"
+    );
+    assert_eq!(
+        cfg.session_auto_idle_secs,
+        crate::config::env_parse::session::SESSION_AUTO_IDLE_SECS_DEFAULT,
+        "自动会话空闲窗口须取固定默认 30"
+    );
+    assert_eq!(
+        cfg.session_auto_max_entries,
+        crate::config::env_parse::session::SESSION_AUTO_MAX_ENTRIES_DEFAULT,
+        "自动会话状态表容量须取固定默认 1024"
     );
 }
 

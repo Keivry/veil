@@ -120,6 +120,9 @@ pub struct NonstreamDetail {
     pub finish_reason: Option<String>,
     /// `record_chat*` 的返回值——与 KPI `requests` 同集合的唯一桥接。
     pub counted_metrics: bool,
+    /// `Responded` 的响应体仍为未读完流（仅非流错误体超限流式化分支），
+    /// 完成守卫须移入响应体包装而非返回前提前完成。
+    pub streamed_body: bool,
 }
 
 impl NonstreamDetail {

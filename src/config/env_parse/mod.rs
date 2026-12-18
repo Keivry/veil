@@ -234,6 +234,10 @@ pub struct Config {
     pub session_headers: SessionHeaders,
     /// 会话别名表容量（文件专属 `[session].alias_max_entries`，按别名条目计，默认 1024）。
     pub session_alias_max_entries: usize,
+    /// 自动会话 id 空闲复用窗口秒数（文件专属 `[session].auto_idle_secs`，默认 30，须 ≥1）。
+    pub session_auto_idle_secs: u64,
+    /// 自动会话状态表容量（文件专属 `[session].auto_max_entries`，默认 1024，须 ≥1）。
+    pub session_auto_max_entries: usize,
     /// 自定义正则规则文件（`PII_CUSTOM_RULES_FILE` 或 `PII_CUSTOM_RULES`，JSON 数组）。
     pub pii_custom_rules_file: Option<PathBuf>,
     /// 自定义模式文件（`PII_CUSTOM_PATTERNS_FILE` 或 `PII_CUSTOM_PATTERNS`，数组或映射）。
@@ -415,6 +419,8 @@ impl Config {
         let SessionParts {
             headers: session_headers,
             alias_max_entries: session_alias_max_entries,
+            auto_idle_secs: session_auto_idle_secs,
+            auto_max_entries: session_auto_max_entries,
         } = session::load(session)?;
         let LlmParts {
             llm_upstreams,
@@ -462,6 +468,8 @@ impl Config {
             pii_scope_max_conversations,
             session_headers: SessionHeaders::new(session_headers),
             session_alias_max_entries,
+            session_auto_idle_secs,
+            session_auto_max_entries,
             pii_custom_rules_file,
             pii_custom_patterns_file,
             pii_custom_dict_file,

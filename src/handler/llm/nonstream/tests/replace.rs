@@ -7,6 +7,7 @@ use {
     crate::{
         config::{HeaderReplaceRule, UpstreamOverrides},
         handler::llm::{
+            ConversationAutoCtx,
             ExpandCtx,
             nonstream::{NonstreamCtx, NonstreamOutcome, serve_nonstream},
         },
@@ -82,6 +83,7 @@ async fn header_models_gate_uses_expand_model_not_rewritten_body_model() {
         inbound: &expand_inbound,
         outbound_id: None,
         model: Some("original-model".to_string()),
+        conversation_auto: ConversationAutoCtx::Disabled,
     };
     let overrides = gated_overrides();
     let ctx = NonstreamCtx {
@@ -129,6 +131,7 @@ async fn header_models_gate_skips_when_expand_model_is_none() {
             inbound: &expand_inbound,
             outbound_id: None,
             model: None,
+            conversation_auto: ConversationAutoCtx::Disabled,
         },
         ..test_ctx(Protocol::Chat)
     };

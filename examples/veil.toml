@@ -137,6 +137,10 @@ headers = ["x-veil-conversation-id", "x-opencode-session", "x-opencode-session-i
 # 会话别名表容量（≥1，按**别名条目**计，缺省 1024）；每个 Responses 响应最多写 2 条
 # （response.id 与 conversation.id），故 1024 约覆盖 512 个响应会话；与 max_conversations 解耦。
 alias_max_entries = 1024
+# 自动会话 id 空闲复用窗口（秒，≥1，缺省 30）；无客户端锚点时 `$conversation-auto` 按连接复用。
+auto_idle_secs = 30
+# 自动会话状态表容量（≥1，缺省 1024）；满时淘汰最旧空闲条目，不淘汰在途 key。
+auto_max_entries = 1024
 
 # ── LLM 网关 ──
 [llm]

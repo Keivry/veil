@@ -51,6 +51,9 @@ pub(super) async fn finish(
         lifecycle: &env.lifecycle,
     })
     .await;
+    if let Some(guard) = &env.auto_guard {
+        guard.complete();
+    }
     env.hold_gate.store(false, Ordering::Relaxed);
     // 会话捕获的**一次性**收尾计数（每响应至多一次，且与 writeback miss 互斥）。
     // 仅「非截断 + 无传输错误 + 无 hold 阻断 + 上游 2xx」的干净完成才计数：

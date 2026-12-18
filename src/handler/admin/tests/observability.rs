@@ -427,11 +427,14 @@ async fn admin_metrics_expose_pii_scope_mode() {
         "session_alias_evict",
         "session_bind_miss",
         "session_outbound_hmac",
+        "conversation_auto_generated",
+        "conversation_auto_reused",
+        "conversation_auto_skipped_missing_peer",
     ] {
         assert!(body["pii_scope"][k].is_u64(), "缺计数 {k}: {body}");
         assert_eq!(body["pii_scope"][k], 0, "新计数默认须为 0（{k}）: {body}");
     }
-    // 键集合精确断言：既有四键 + 新增五键，无死指标残留。
+    // 键集合精确断言：既有四键 + 会话五键 + 自动会话三键，无死指标残留。
     let mut actual: Vec<&str> = body["pii_scope"]
         .as_object()
         .expect("pii_scope 须为对象")
@@ -448,6 +451,9 @@ async fn admin_metrics_expose_pii_scope_mode() {
         "session_alias_evict",
         "session_bind_miss",
         "session_outbound_hmac",
+        "conversation_auto_generated",
+        "conversation_auto_reused",
+        "conversation_auto_skipped_missing_peer",
     ];
     expected.sort_unstable();
     actual.sort_unstable();
@@ -462,6 +468,38 @@ async fn admin_metrics_expose_pii_scope_mode() {
     );
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&conv_dir).ok();
+}
+
+#[tokio::test]
+async fn admin_metrics_expose_auto_scope_counts_without_ids_or_peer() {
+    let dir = metrics_test_dir("auto-scope-counts");
+    let state = admin_test_state(dir.clone(), dir.join("m.sqlite"));
+    let peer: std::net::SocketAddr = "198.51.100.9:43001".parse().expect("地址合法");
+    let key = crate::service::session_identity::ConversationAutoKey {
+        peer,
+        ingress_port: Some(8877),
+    };
+    let first = state
+        .conversation_auto
+        .acquire(key)
+        .expect("首请求须生成 id");
+    let id = first.id().to_string();
+    let body = metrics_body(state.clone()).await;
+    assert_eq!(body["pii_scope"]["conversation_auto_generated"], 1);
+    assert_eq!(body["pii_scope"]["conversation_auto_reused"], 0);
+    let text = body.to_string();
+    assert!(!text.contains(&id), "管理面指标不得含自动 id 原值: {text}");
+    assert!(
+        !text.contains("198.51.100.9"),
+        "管理面指标不得含原始对端 IP: {text}"
+    );
+    let second = state.conversation_auto.acquire(key).expect("在途须复用 id");
+    let body = metrics_body(state.clone()).await;
+    assert_eq!(body["pii_scope"]["conversation_auto_reused"], 1);
+    first.complete();
+    second.complete();
+    assert_eq!(state.conversation_auto.in_flight_for(key), 0);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]

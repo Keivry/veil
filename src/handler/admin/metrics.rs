@@ -131,6 +131,10 @@ pub(super) fn admin_metrics_body(state: &AppState, range: Option<&str>) -> serde
             "session_alias_evict": gm.session_alias_evict_count(),
             "session_bind_miss": gm.session_bind_miss_count(),
             "session_outbound_hmac": gm.session_outbound_hmac_count(),
+            "conversation_auto_generated": gm.conversation_auto_generated_count(),
+            "conversation_auto_reused": gm.conversation_auto_reused_count(),
+            "conversation_auto_skipped_missing_peer": gm
+                .conversation_auto_skipped_missing_peer_count(),
         },
         "requests_dropped": snap.requests_dropped,
         "requests_aborted": snap.requests_aborted,

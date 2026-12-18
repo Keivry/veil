@@ -20,6 +20,7 @@ use {
     },
 };
 
+mod conversation_auto;
 mod entry;
 mod expand;
 mod headers;

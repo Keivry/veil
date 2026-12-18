@@ -46,9 +46,9 @@
   即 env 胜并记一条冲突 warn；否则取文件声明值；两处皆缺取内建默认。**文件专属**概念的进程 env 面恒空，文件恒胜。
   文件不引入新概念：下表每个键都对应一个白名单 env 名或一个文件专属概念；例外为三处声明式结构化分节
   ——`[llm.upstreams]`（按端口展开为 `LLM_<port>`）、`[llm.targets]`（文件专属上游目标覆盖，无 env 对应源，见下）与 `[command]`（文件专属下游命令配置，见 command-api 规格）
-  ——以及四个文件专属标量键 `request_log.enabled`/`request_log.retention_days`/`session.headers`/
-  `session.alias_max_entries`（无 env 对应源，进程 env 置位不生效；`session.*` 的值经
-  `FileLayerOutcome.session` 直达 `Config`，不参与逐键合并）。
+  ——以及六个文件专属标量键 `request_log.enabled`/`request_log.retention_days`/`session.headers`/
+  `session.alias_max_entries`/`session.auto_idle_secs`/`session.auto_max_entries`（无 env 对应源，
+  进程 env 置位不生效；`session.*` 的值经 `FileLayerOutcome.session` 直达 `Config`，不参与逐键合并）。
 - 过滤边界：白名单过滤只作用于 `Config::from_env` 收集到的**进程 env**；`Config::load_from(&HashMap)` 与文件层
   「映射为规范名后注入」的通道**保持不变**（文件值到达 `Config` 的唯一路径即该注入），故测试/脚本经 map
   注入的键不受过滤影响。
@@ -71,7 +71,7 @@
 - 示例：`examples/veil.toml`（各分节代表键 + 中文注释；不含密钥类键，`0644` 权限即可加载）。
 
 文件 schema 键表（TOML 分节写法；键集由锁步测试与 `src/config/file_layer/mod.rs` 的封闭映射表逐项绑定，
-`llm.targets`/`command`/`server` 为文件专属键根，`request_log.enabled`/`request_log.retention_days`/`session.headers`/`session.alias_max_entries` 为文件专属标量键（均无 env 对应源，增删须同步本表）。`server` 根下仅 `listen_addr` 属纯文件专属，`server.surface_mode` 有 env 映射（`VEIL_ENTRY_MODE`），故两者分别成行；
+`llm.targets`/`command`/`server` 为文件专属键根，`request_log.enabled`/`request_log.retention_days`/`session.headers`/`session.alias_max_entries`/`session.auto_idle_secs`/`session.auto_max_entries` 为文件专属标量键（均无 env 对应源，增删须同步本表）。`server` 根下仅 `listen_addr` 属纯文件专属，`server.surface_mode` 有 env 映射（`VEIL_ENTRY_MODE`），故两者分别成行；
 
 | 文件键 | 规范 env 名 | TOML 类型 | 说明 |
 |:--|:--|:--|:--|
@@ -112,6 +112,8 @@
 | `pii_scope.max_conversations` | `PII_SCOPE_MAX_CONVERSATIONS` | usize | PII 会话条目上限；须 ≥1 |
 | `session.headers` | `（文件专属）` | array of string | **唯一**会话头链（有序，首个合法非空值胜出；PII 作用域、请求记录与 `$conversation` 共用）；非空数组，每项须为合法 HTTP 头名，大小写归一后不得重复；拒绝保留鉴权/传输头（含 `cookie`）与 `x-opencode-parent-session-id`/`x-session-affinity`/`x-session-id`；缺省 `["x-veil-conversation-id", "x-opencode-session", "x-opencode-session-id"]`。头名不因配置而隐式从上游请求剔除（`x-veil-*` 仍按内部命名空间规则移除，需剔除普通名时用目标级 `drop_headers`） |
 | `session.alias_max_entries` | `（文件专属）` | usize | 会话别名表容量（**按别名条目计**，须 ≥1，缺省 `1024`）；每个 Responses 响应最多写 `response.id` 与 `conversation.id` 两条，故 1024 约覆盖 512 个响应会话；与 `pii_scope.max_conversations` 解耦（需对齐时设为 2 × 会话数） |
+| `session.auto_idle_secs` | `（文件专属）` | u64 | 自动会话 id 空闲复用窗口秒数（`$conversation-auto` 无锚点兜底）；须 ≥1，缺省 `30`；0 或负数 fail-closed 拒启动 |
+| `session.auto_max_entries` | `（文件专属）` | usize | 自动会话状态表容量（按下游连接 key 计）；须 ≥1，缺省 `1024`；0 或负数 fail-closed 拒启动 |
 | `redaction.enabled` | `REDACTION_ENABLED` | bool | 脱敏总开关；env 别名 `PII_REDACTION_ENABLED` |
 | `redaction.fuzzy_restore` | `PII_FUZZY_RESTORE` | bool | 残缺占位符按序号回查还原 |
 | `redaction.detection_hardening` | `PII_DETECTION_HARDENING` | bool | 严格边界复核（丢弃 ASCII 粘连与前导零 IPv4） |
@@ -142,10 +144,13 @@
 - `override_existing` 冲突策略（目标级布尔，缺省 `true`；旧键名 `override` 已在 0.2.0 移除）：`true` = 恒胜（上述语义）；`false` = 合并模式——headers 仅当客户端
   未发送同名头时新增，客户端自带的同名头（如 opencode 的动态 `x-opencode-session`）逐值保留，`params` 的 `default` 与 `override` 两段均仅在请求体原文缺失该顶层键时写入（客户端已有值恒保留），
     `drop` 不受开关影响（两态均删除所列顶层键）；合并模式下同一键跨段仍「后段生效」，但仅限配置段之间，绝不覆盖客户端值。
-- 头值动态插值（仅 `headers` 表的值；`user_agent` 恒为字面值、不参与插值）：值内 `$` 触发展开，三种来源——
+- 头值动态插值（仅 `headers` 表的值；`user_agent` 恒为字面值、不参与插值）：值内 `$` 触发展开，四种来源——
   `$conversation`（展开为会话身份的出站标识；客户端声明的锚点输出原值、服务端锚点输出 `veil-outbound-v1` 域分离 HMAC，头名取自 `[session].headers` 首项，默认 `x-veil-conversation-id`）、
+  `$conversation-auto`（展开资格先于 `outbound_id` 判定：仅对 `chat`/`anthropic`/`responses` 对话协议且非 `redact_only` 生效；NonDialog 与 `count_tokens` 即使可解析出客户端锚点也跳过该条目注入、不更新自动状态、不计 `session_outbound_hmac`。资格成立时有 `outbound_id` 则与 `$conversation` 同值且不触碰自动状态、不要求 `ConnectInfo`；仅无锚点时使用进程内自动会话状态：key 为下游直连 `ConnectInfo<SocketAddr>` 的 IP + TCP 源端口 + 入口端口（不信任 `X-Forwarded-For`/`X-Real-IP` 等代理头），在 `auto_idle_secs` 空闲窗口内或在途请求复用 `current_id`，否则生成 128-bit 随机不透明 id 并轮换；同一请求多次展开得到同一 id；有界容量 `auto_max_entries` 满时按最近使用淘汰最旧空闲条目、不淘汰在途 key，全在途无可淘汰时使用不落表临时 id（完成 no-op、计 generated）。`ConnectInfo` 缺失（且无 `outbound_id`）或 CSPRNG 失败时跳过该条目且不更新状态（缺 peer 每请求至多计一次跳过计数）。自动 id 仅用于出站 header，不写入 `SessionIdentity.canonical`、不影响 PII 作用域与日志会话键，也不记录完整 id 到日志）、
   `$request-id`（入站 `x-request-id` 首值）、`$header(<入站头名>)`（镜像任意入站头首值，头名大小写不敏感）；
   `$$` 转义为字面 `$`；一个值内允许多片段与字面混排；不含 `$` 的值走静态路径逐项零变化。
+  `$conversation-auto` 在 `$conversation` 之前匹配（关键字后须非 `[A-Za-z0-9_]`）；v0.2.4 中
+  `$conversation-auto` 曾被解析为 `$conversation` + 字面 `-auto`，本变更有意改为单个自动会话段。
   来源缺失时该条目跳过不注入（不写、不改、不删——客户端同名头按未声明语义保留；不产生空值、不使请求失败）；
   来源头存在但值为空时按存在处理（展开为空值并照常注入）；来源头存在但其值不可解析为可见 ASCII 时按来源缺失
   处理（跳过不注入）；展开结果防御性校验失败时跳过并记一次 warn（理论不可达）。同表其余条目照常。
@@ -154,6 +159,12 @@
   opencode 动态 session 配方：`headers` 写 `x-opencode-session = "$conversation"`——客户端携带会话键头时
   动态透传其首值（会话粘性随键头走），缺失时跳过（不注入伪造值）；合并模式下客户端自带该头时原样保留。
   若相反地希望上游完全看不到该头（连客户端自带的动态身份头一并抑制），在同目标 `drop_headers` 中列出该头名即可。
+- `$conversation-auto` 已知限制：TCP 源端口变化（重连/NAT 等）会使同一客户端会话拆分；keep-alive 连接上的独立会话在
+  `auto_idle_secs` 空闲窗口内会合并为同一自动 id；经前置代理时直连 `ConnectInfo` 为代理地址，代理后的多个客户端可能视为同一对端；
+  状态仅保存在进程内存，veil 重启即丢失（不持久化、不跨实例共享）。自动 id 为 128-bit 随机不透明值（不含 IP/时间），仅用于出站 header，
+  不写入 `SessionIdentity.canonical`、不影响 PII 作用域与审计/请求日志会话键，日志不记录完整 id 或原始对端地址；
+  CSPRNG 失败时保留既有状态并跳过注入；容量已满且全部条目在途时使用不落表临时 id（完成 no-op、计 generated）。
+  非流错误体流式化与流式错误透传在响应体读完或丢弃时完成；非流普通响应、流式正常结束与客户端中断均完成并保持重复完成幂等。
 - `user_agent` 出站 `User-Agent` 恒胜覆盖（目标级字符串，与 `override_existing` 正交）：声明后出站 UA 恒为该单一配置值——
   与 `override_existing` 取值及客户端是否发送 UA 均无关；未声明时 UA 装配逐项零变化（客户端值透传、未发送则不含该头）。
   对话与 NonDialog 透传路径一致生效。值须为合法 HTTP 头值（禁 CR/LF），空/全空白/含首尾空白拒启动（不做静默修剪）；同一目标与 `headers` 中
@@ -1035,6 +1046,9 @@ provider 侧计费指标，网关侧不可见真值，即使代价未知也不�
   会话头链 `[session].headers`（默认 `["x-veil-conversation-id", "x-opencode-session",
   "x-opencode-session-id"]`）与别名容量 `[session].alias_max_entries`（默认 `1024`）与模式正交生效；
   非法值一律拒启动（fail-closed）。
+- `$conversation-auto` 观测：`/_admin/metrics` 的 `pii_scope` 对象只读暴露
+  `conversation_auto_generated`/`conversation_auto_reused`/`conversation_auto_skipped_missing_peer`
+  三计数；不记录完整自动 id、原始对端地址或 key，自动 id 不进入请求日志/审计会话列。
 
 凭据还原授权：响应侧凭据
 还原为**请求级授权**——仅当 token 属「本请求脱敏实际产出」（minted-set，随请求销毁）时才

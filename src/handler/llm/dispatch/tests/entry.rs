@@ -43,6 +43,7 @@ fn shared_ctx_equivalence() {
         init_conv: None,
         req_model: "m".to_string(),
         stream_log: None,
+        auto_guard: None,
     };
     let nonstream = NonstreamCtx {
         req,

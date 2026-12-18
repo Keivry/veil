@@ -72,6 +72,7 @@ pub(super) fn pump_ctx(
         init_conv: None,
         req_model: String::new(),
         stream_log: None,
+        auto_guard: None,
     }
 }
 
@@ -209,6 +210,7 @@ data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"argu
         init_conv: None,
         req_model: String::new(),
         stream_log: None,
+        auto_guard: None,
     };
     let (outcome, frames) = collect_pump(upstream, ctx).await;
     assert!(!outcome.block_injected, "截断丢弃非阻断，不得注阻断帧");
@@ -281,6 +283,7 @@ data: [DONE]
         init_conv: None,
         req_model: String::new(),
         stream_log: None,
+        auto_guard: None,
     };
     let (outcome, frames) = collect_pump(upstream, ctx).await;
     assert!(!outcome.block_injected, "良性工具调用不得阻断");

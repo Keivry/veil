@@ -1,5 +1,6 @@
 //! 网关改写/非流集成单测（自 `mod.rs` 拆出；`#[cfg(test)]` 门控，见 `mod.rs` 声明）。
 
+mod conversation_auto;
 mod expand;
 mod replace;
 

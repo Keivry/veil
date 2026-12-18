@@ -14,7 +14,7 @@ use {
         service::{
             llm_gateway::{self, GatewayMetrics, Protocol},
             redaction::leaf::PROTOCOL_HEADER_NAME,
-            session_identity::OutboundId,
+            session_identity::{AutoRequestSlot, OutboundId},
         },
     },
     axum::{
@@ -23,8 +23,13 @@ use {
         response::{IntoResponse, Response},
     },
     serde_json::json,
+    std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+mod auto_body;
 pub mod dispatch;
 pub mod nonstream;
 pub mod pump;
@@ -52,6 +57,13 @@ pub(crate) fn audit_scan_body_over_limit(len: usize) -> bool { len > AUDIT_SUBLI
 /// 借用随后会被 move 的 identity，也避免在展开时重新解析身份。`model` 同理由
 /// dispatch 写入（对话路径 `Some`，NonDialog `None`）。
 #[derive(Clone)]
+pub enum ConversationAutoCtx {
+    Disabled,
+    NoPeer(Arc<AtomicBool>),
+    Ready(Arc<AutoRequestSlot>),
+}
+
+#[derive(Clone)]
 pub struct ExpandCtx<'a> {
     /// 原始入站请求头（`parts.headers`）。
     pub inbound: &'a HeaderMap,
@@ -59,6 +71,8 @@ pub struct ExpandCtx<'a> {
     pub outbound_id: Option<OutboundId>,
     /// 本次请求的 `model`（`$model` 类展开使用；NonDialog 为 `None`）。
     pub model: Option<String>,
+    /// `$conversation-auto` 展开资格与槽：资格判断先于 `outbound_id`。
+    pub conversation_auto: ConversationAutoCtx,
 }
 
 /// 上游转发头：透传客户端入站头——仅剔除协议必要项（`host`/`content-length`/
@@ -212,11 +226,29 @@ fn expand_template(
             HeaderValueSegment::Literal(text) => out.push_str(text),
             HeaderValueSegment::Conversation => {
                 let outbound = ctx.outbound_id.as_ref()?;
-                out.push_str(outbound.as_str());
-                if outbound.is_server_hmac() {
-                    server_hmac_segments = server_hmac_segments.saturating_add(1);
-                }
+                append_outbound(&mut out, outbound, &mut server_hmac_segments);
             }
+            HeaderValueSegment::ConversationAuto => match &ctx.conversation_auto {
+                ConversationAutoCtx::Disabled => return None,
+                ConversationAutoCtx::NoPeer(skip_once) => {
+                    if let Some(outbound) = ctx.outbound_id.as_ref() {
+                        append_outbound(&mut out, outbound, &mut server_hmac_segments);
+                    } else {
+                        if !skip_once.swap(true, Ordering::AcqRel) {
+                            metrics.record_conversation_auto_skipped_missing_peer();
+                        }
+                        return None;
+                    }
+                }
+                ConversationAutoCtx::Ready(slot) => {
+                    if let Some(outbound) = ctx.outbound_id.as_ref() {
+                        append_outbound(&mut out, outbound, &mut server_hmac_segments);
+                    } else {
+                        let id = slot.resolve()?;
+                        out.push_str(&id);
+                    }
+                }
+            },
             HeaderValueSegment::RequestId => {
                 out.push_str(inbound_first_value(ctx.inbound, REQUEST_ID_HEADER)?);
             }
@@ -236,6 +268,13 @@ fn expand_template(
             tracing::warn!("动态头值展开结果不符合 http 头值语义，跳过该条目（理论不可达）");
             None
         }
+    }
+}
+
+fn append_outbound(out: &mut String, outbound: &OutboundId, server_hmac_segments: &mut u32) {
+    out.push_str(outbound.as_str());
+    if outbound.is_server_hmac() {
+        *server_hmac_segments = server_hmac_segments.saturating_add(1);
     }
 }
 
@@ -305,7 +344,7 @@ pub use {
 #[cfg(test)]
 pub(crate) mod test_support {
     use {
-        super::ExpandCtx,
+        super::{ConversationAutoCtx, ExpandCtx},
         crate::config::Config,
         axum::http::HeaderMap,
         std::collections::HashMap,
@@ -343,6 +382,7 @@ pub(crate) mod test_support {
             inbound: EMPTY.get_or_init(HeaderMap::new),
             outbound_id: None,
             model: None,
+            conversation_auto: ConversationAutoCtx::Disabled,
         }
     }
 
@@ -352,6 +392,7 @@ pub(crate) mod test_support {
             inbound,
             outbound_id: None,
             model: None,
+            conversation_auto: ConversationAutoCtx::Disabled,
         }
     }
 
@@ -364,6 +405,7 @@ pub(crate) mod test_support {
             inbound,
             outbound_id,
             model: None,
+            conversation_auto: ConversationAutoCtx::Disabled,
         }
     }
 }

@@ -3,6 +3,7 @@
 
 use {
     super::{
+        ConversationAutoCtx,
         ExpandCtx,
         NondialogCtx,
         NonstreamCtx,
@@ -41,19 +42,23 @@ use {
                     RedactionTally,
                 },
             },
-            session_identity,
+            session_identity::{self, AutoCompletionGuard, AutoRequestSlot, ConversationAutoKey},
         },
         state::AppState,
     },
     axum::{
         Json,
         body::Body,
-        extract::{Request, State},
+        extract::{ConnectInfo, Request, State},
         http::{HeaderMap, StatusCode, header},
         response::{IntoResponse, Response},
     },
     serde_json::json,
-    std::{sync::Arc, time::Instant},
+    std::{
+        net::SocketAddr,
+        sync::{Arc, atomic::AtomicBool},
+        time::Instant,
+    },
 };
 
 mod scope;
@@ -341,6 +346,7 @@ async fn serve_inner(
                 state.conversation_secret.as_ref(),
             ),
             model: None,
+            conversation_auto: crate::handler::llm::ConversationAutoCtx::Disabled,
         };
         let (resp, detail) = serve_nondialog_detailed(
             client,
@@ -386,10 +392,40 @@ async fn serve_inner(
     // 动态头值展开上下文（design D5）：身份解析完成后预计算 `$conversation` 出站标识，
     // 之后三路径只读该 owned 值，不再借用 identity。
     let outbound_id = session_identity::outbound_id(&identity, state.conversation_secret.as_ref());
+    let (conversation_auto, auto_guard) = if protocol.is_dialog()
+        && !redact_only
+        && target
+            .overrides
+            .is_some_and(|overrides| overrides.uses_conversation_auto())
+    {
+        match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+            Some(ConnectInfo(peer)) => {
+                let slot = Arc::new(AutoRequestSlot::new(
+                    state.conversation_auto.clone(),
+                    ConversationAutoKey {
+                        peer: *peer,
+                        ingress_port,
+                    },
+                ));
+                (
+                    ConversationAutoCtx::Ready(Arc::clone(&slot)),
+                    Some(AutoCompletionGuard::new(slot)),
+                )
+            }
+            None => (
+                ConversationAutoCtx::NoPeer(Arc::new(AtomicBool::new(false))),
+                None,
+            ),
+        }
+    } else {
+        (ConversationAutoCtx::Disabled, None)
+    };
+    let mut auto_guard = auto_guard;
     let expand = ExpandCtx {
         inbound: &parts.headers,
         outbound_id,
         model: Some(req_model.clone()),
+        conversation_auto,
     };
     // 作用域选择：`request` 逐请求、`conversation` 取存储共享的 `Arc<PiiScope>`；
     // 两种模式在 canonical 存在时都挂载会话写回（别名绑定与模式正交）。
@@ -463,7 +499,7 @@ async fn serve_inner(
             rw.tally
         },
     };
-    let pump_ctx = || StreamPumpCtx {
+    let pump_ctx = |auto_guard: Option<AutoCompletionGuard>| StreamPumpCtx {
         req: req.clone(),
         hold_max,
         hold_max_frames,
@@ -471,6 +507,7 @@ async fn serve_inner(
         init_conv: rw.init_conv.clone(),
         req_model: req_model.clone(),
         stream_log: None,
+        auto_guard,
     };
     // redact-only 变体（count_tokens）恒走非流有界读路径（受
     // `NONSTREAM_MAX_BYTES` 约束），不因请求体 stream 意图误入 SSE 泵。
@@ -512,6 +549,7 @@ async fn serve_inner(
                         state.config.nonstream_max_bytes,
                         &state.gateway_metrics,
                         &scope,
+                        auto_guard.take(),
                     )
                     .await;
                     return Served::NonStream(NonStreamServed {
@@ -531,7 +569,7 @@ async fn serve_inner(
                 let lifecycle = Arc::new(crate::service::request_log::StreamLifecycle::new_at(
                     trace.req_start(),
                 ));
-                let mut pctx = pump_ctx();
+                let mut pctx = pump_ctx(auto_guard.take());
                 pctx.stream_log = Some(StreamLog {
                     guard: state
                         .request_log
@@ -570,13 +608,26 @@ async fn serve_inner(
     let (outcome, detail) =
         serve_detailed(client, dialog_method, &url, fwd_headers, rw.body, nctx).await;
     match outcome {
-        NonstreamOutcome::Responded(resp) => Served::NonStream(NonStreamServed { resp, detail }),
+        NonstreamOutcome::Responded(resp) => {
+            let resp = if detail.streamed_body {
+                match auto_guard.take() {
+                    Some(guard) => super::auto_body::guard_response_body(resp, guard),
+                    None => resp,
+                }
+            } else {
+                if let Some(guard) = auto_guard.take() {
+                    guard.complete();
+                }
+                resp
+            };
+            Served::NonStream(NonStreamServed { resp, detail })
+        }
         // 客户端未要求流但上游回 SSE 时，转字节泵保证终止闭合。
         // 泵 conv 首选透传的请求会话（与 `rw.init_conv` 同源），
         // 缺失才用改写输出的会话。
         NonstreamOutcome::Stream(up, req_conv) => {
             let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
-            let mut pctx = pump_ctx();
+            let mut pctx = pump_ctx(auto_guard.take());
             if req_conv.is_some() {
                 pctx.init_conv = req_conv;
             }
@@ -623,6 +674,7 @@ pub(super) async fn stream_upstream_passthrough(
     max_bytes: usize,
     metrics: &llm_gateway::GatewayMetrics,
     scope: &Scope,
+    auto_guard: Option<AutoCompletionGuard>,
 ) -> Response {
     // 上游状态码经受约束类型承载；非法值按现状回退 `502`。
     let upstream_status = llm_gateway::UpstreamStatus::new(up.status().as_u16());
@@ -670,9 +722,13 @@ pub(super) async fn stream_upstream_passthrough(
     // `status >= 400` 错误体按透传语义保状态保字节，流式转发仅为内存安全，
     // 不改写为 502、不缓冲放大。
     if is_error {
-        return builder
+        let resp = builder
             .body(Body::from_stream(up.bytes_stream()))
             .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "upstream").into_response());
+        return match auto_guard {
+            Some(guard) => super::auto_body::guard_response_body(resp, guard),
+            None => resp,
+        };
     }
     // 非错误状态有界读（至多 `max_bytes + 1`），严格超限 fail-closed 502。
     let bytes = match super::nonstream::read_bounded_body(up, max_bytes, metrics).await {

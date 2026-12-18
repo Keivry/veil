@@ -204,6 +204,7 @@ pub async fn serve_detailed(
                     status: status_u16,
                     is_chat: true,
                 });
+                detail.streamed_body = true;
                 return (
                     NonstreamOutcome::Responded(error_streaming_response(
                         status_u16,

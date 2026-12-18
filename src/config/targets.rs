@@ -141,6 +141,17 @@ impl Default for UpstreamOverrides {
     }
 }
 
+impl UpstreamOverrides {
+    pub fn uses_conversation_auto(&self) -> bool {
+        self.headers.values().any(|spec| match spec {
+            HeaderValueSpec::Static(_) => false,
+            HeaderValueSpec::Template(segments) => segments
+                .iter()
+                .any(|segment| matches!(segment, HeaderValueSegment::ConversationAuto)),
+        })
+    }
+}
+
 /// 头值动态插值的单片段（`parse_header_value_spec` 预编译产物）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeaderValueSegment {
@@ -148,6 +159,8 @@ pub enum HeaderValueSegment {
     Literal(String),
     /// `$conversation`：会话头链首项（`[session].headers[0]`）所指入站头的原始值。
     Conversation,
+    /// `$conversation-auto`：有会话锚点时同 `$conversation`，否则按下游连接自动兜底 id。
+    ConversationAuto,
     /// `$request-id`：入站 `x-request-id` 的首个值。
     RequestId,
     /// `$header(<入站头名>)`：镜像指定入站头的首个值（匹配大小写不敏感）。
@@ -510,6 +523,12 @@ fn parse_header_value_spec(key: TargetKey, name: &str, value: &str) -> Result<He
         if after.is_empty() {
             return Err(invalid("结尾孤立 `$`（字面 `$` 须写作 `$$`）".to_string()));
         }
+        if let Some(after) = strip_interpolation_keyword(after, "conversation-auto") {
+            flush_literal(&mut literal, &mut segments).map_err(invalid)?;
+            segments.push(HeaderValueSegment::ConversationAuto);
+            rest = after;
+            continue;
+        }
         if let Some(after) = strip_interpolation_keyword(after, "conversation") {
             flush_literal(&mut literal, &mut segments).map_err(invalid)?;
             segments.push(HeaderValueSegment::Conversation);
@@ -593,7 +612,7 @@ fn flush_literal(
 fn unknown_interpolation_reason(after: &str) -> String {
     let snippet: String = after.chars().take(16).collect();
     format!(
-        "未知插值形态 `${snippet}`（仅支持 $conversation / $request-id / $header(名) 与 $$ 转义；字面 $ 须写作 $$）"
+        "未知插值形态 `${snippet}`（仅支持 $conversation / $conversation-auto / $request-id / $header(名) 与 $$ 转义；字面 $ 须写作 $$）"
     )
 }
 

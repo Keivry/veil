@@ -23,10 +23,18 @@ use {
 mod input;
 mod types;
 
+pub mod auto;
 pub mod capture;
 pub mod outbound;
 
 pub use {
+    auto::{
+        AutoCompletionGuard,
+        AutoLease,
+        AutoRequestSlot,
+        ConversationAutoKey,
+        ConversationAutoRegistry,
+    },
     capture::{CapturedIds, ResponseShape, capture_response_ids},
     input::first_rejected_header,
     outbound::{OutboundId, outbound_id},

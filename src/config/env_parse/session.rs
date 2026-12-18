@@ -23,6 +23,12 @@ pub const SESSION_HEADER_DEFAULTS: [&str; 3] = [
 /// 默认别名表容量（按**别名条目**计；每个 Responses 响应最多写 2 条）。
 pub const SESSION_ALIAS_MAX_ENTRIES_DEFAULT: usize = 1024;
 
+/// 自动会话 id 空闲复用窗口默认秒数（`[session].auto_idle_secs`，须 ≥1）。
+pub const SESSION_AUTO_IDLE_SECS_DEFAULT: u64 = 30;
+
+/// 自动会话状态表默认容量（`[session].auto_max_entries`，须 ≥1）。
+pub const SESSION_AUTO_MAX_ENTRIES_DEFAULT: usize = 1024;
+
 /// 保留头名（大小写不敏感）：鉴权/传输类。作会话键时凭据会被卷入键派生，
 /// 或该头在出站装配期被剔除导致取值不稳定；`cookie` 另属会话/凭据载体。
 const RESERVED_SESSION_HEADERS: [&str; 9] = [
@@ -68,6 +74,8 @@ fn reject_reason(name: &str) -> Option<&'static str> {
 pub struct SessionParts {
     pub headers: Vec<String>,
     pub alias_max_entries: usize,
+    pub auto_idle_secs: u64,
+    pub auto_max_entries: usize,
 }
 
 impl Default for SessionParts {
@@ -78,6 +86,8 @@ impl Default for SessionParts {
                 .map(|name| (*name).to_string())
                 .collect(),
             alias_max_entries: SESSION_ALIAS_MAX_ENTRIES_DEFAULT,
+            auto_idle_secs: SESSION_AUTO_IDLE_SECS_DEFAULT,
+            auto_max_entries: SESSION_AUTO_MAX_ENTRIES_DEFAULT,
         }
     }
 }
@@ -87,6 +97,8 @@ impl std::fmt::Debug for SessionParts {
         f.debug_struct("SessionParts")
             .field("headers", &"[redacted]")
             .field("alias_max_entries", &self.alias_max_entries)
+            .field("auto_idle_secs", &self.auto_idle_secs)
+            .field("auto_max_entries", &self.auto_max_entries)
             .finish()
     }
 }
@@ -149,6 +161,8 @@ impl std::fmt::Debug for SessionHeaders {
 pub struct SessionFileConfig {
     pub headers: Option<Vec<String>>,
     pub alias_max_entries: Option<usize>,
+    pub auto_idle_secs: Option<u64>,
+    pub auto_max_entries: Option<usize>,
 }
 
 impl std::fmt::Debug for SessionFileConfig {
@@ -156,6 +170,8 @@ impl std::fmt::Debug for SessionFileConfig {
         f.debug_struct("SessionFileConfig")
             .field("headers", &self.headers.as_ref().map(|_| "[redacted]"))
             .field("alias_max_entries", &self.alias_max_entries)
+            .field("auto_idle_secs", &self.auto_idle_secs)
+            .field("auto_max_entries", &self.auto_max_entries)
             .finish()
     }
 }
@@ -167,21 +183,34 @@ fn default_headers() -> Vec<String> {
         .collect()
 }
 
-/// 解析 `[session]`：缺省补默认链与默认容量，随后整体校验。
+/// 解析 `[session]`：缺省补默认链、别名容量与自动会话参数，随后整体校验。
 pub fn load(file: Option<SessionFileConfig>) -> Result<SessionParts> {
-    let (headers, alias_max_entries) = match file {
+    let (headers, alias_max_entries, auto_idle_secs, auto_max_entries) = match file {
         Some(cfg) => (
             cfg.headers.unwrap_or_else(default_headers),
             cfg.alias_max_entries
                 .unwrap_or(SESSION_ALIAS_MAX_ENTRIES_DEFAULT),
+            cfg.auto_idle_secs.unwrap_or(SESSION_AUTO_IDLE_SECS_DEFAULT),
+            cfg.auto_max_entries
+                .unwrap_or(SESSION_AUTO_MAX_ENTRIES_DEFAULT),
         ),
-        None => (default_headers(), SESSION_ALIAS_MAX_ENTRIES_DEFAULT),
+        None => (
+            default_headers(),
+            SESSION_ALIAS_MAX_ENTRIES_DEFAULT,
+            SESSION_AUTO_IDLE_SECS_DEFAULT,
+            SESSION_AUTO_MAX_ENTRIES_DEFAULT,
+        ),
     };
-    validate(headers, alias_max_entries)
+    validate(headers, alias_max_entries, auto_idle_secs, auto_max_entries)
 }
 
-/// 校验并规范化头链（trim 后保留原拼写）与别名容量。
-fn validate(headers: Vec<String>, alias_max_entries: usize) -> Result<SessionParts> {
+/// 校验并规范化头链（trim 后保留原拼写）、别名容量与自动会话参数。
+fn validate(
+    headers: Vec<String>,
+    alias_max_entries: usize,
+    auto_idle_secs: u64,
+    auto_max_entries: usize,
+) -> Result<SessionParts> {
     if headers.is_empty() {
         return Err(config_error(
             "[session].headers",
@@ -226,9 +255,29 @@ fn validate(headers: Vec<String>, alias_max_entries: usize) -> Result<SessionPar
             ),
         ));
     }
+    if auto_idle_secs < 1 {
+        return Err(config_error(
+            "[session].auto_idle_secs",
+            &format!(
+                "[session].auto_idle_secs 须 ≥ 1（自动会话 id 空闲复用窗口秒数，\
+                 0 等于禁用空闲复用），实际 {auto_idle_secs}，拒绝启动"
+            ),
+        ));
+    }
+    if auto_max_entries < 1 {
+        return Err(config_error(
+            "[session].auto_max_entries",
+            &format!(
+                "[session].auto_max_entries 须 ≥ 1（自动会话状态表容量，\
+                 0 等于禁用自动会话表），实际 {auto_max_entries}，拒绝启动"
+            ),
+        ));
+    }
     Ok(SessionParts {
         headers,
         alias_max_entries,
+        auto_idle_secs,
+        auto_max_entries,
     })
 }
 

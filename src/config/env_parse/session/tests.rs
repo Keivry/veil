@@ -2,6 +2,8 @@
 
 use super::{
     SESSION_ALIAS_MAX_ENTRIES_DEFAULT,
+    SESSION_AUTO_IDLE_SECS_DEFAULT,
+    SESSION_AUTO_MAX_ENTRIES_DEFAULT,
     SESSION_HEADER_DEFAULTS,
     SessionFileConfig,
     SessionParts,
@@ -11,9 +13,20 @@ use super::{
 };
 
 fn file(headers: Option<Vec<&str>>, alias_max_entries: Option<usize>) -> SessionFileConfig {
+    file_with_auto(headers, alias_max_entries, None, None)
+}
+
+fn file_with_auto(
+    headers: Option<Vec<&str>>,
+    alias_max_entries: Option<usize>,
+    auto_idle_secs: Option<u64>,
+    auto_max_entries: Option<usize>,
+) -> SessionFileConfig {
     SessionFileConfig {
         headers: headers.map(|list| list.into_iter().map(str::to_string).collect()),
         alias_max_entries,
+        auto_idle_secs,
+        auto_max_entries,
     }
 }
 
@@ -38,6 +51,40 @@ fn default_parts_follow_design_d6_order() {
     );
     assert_eq!(parts.alias_max_entries, 1024);
     assert_eq!(parts.alias_max_entries, SESSION_ALIAS_MAX_ENTRIES_DEFAULT);
+    assert_eq!(parts.auto_idle_secs, 30);
+    assert_eq!(parts.auto_idle_secs, SESSION_AUTO_IDLE_SECS_DEFAULT);
+    assert_eq!(parts.auto_max_entries, 1024);
+    assert_eq!(parts.auto_max_entries, SESSION_AUTO_MAX_ENTRIES_DEFAULT);
+}
+
+#[test]
+fn auto_session_config_loads_explicit_values() {
+    let parts = load(Some(file_with_auto(None, None, Some(45), Some(2048))))
+        .expect("合法自动会话配置须可加载");
+    assert_eq!(parts.auto_idle_secs, 45);
+    assert_eq!(parts.auto_max_entries, 2048);
+    assert_eq!(parts.alias_max_entries, SESSION_ALIAS_MAX_ENTRIES_DEFAULT);
+
+    let lower = load(Some(file_with_auto(None, None, Some(1), Some(1)))).expect("下界 1 须合法");
+    assert_eq!(lower.auto_idle_secs, 1);
+    assert_eq!(lower.auto_max_entries, 1);
+}
+
+#[test]
+fn auto_session_zero_values_rejected_naming_keys() {
+    let err = load(Some(file_with_auto(None, None, Some(0), None))).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("[session].auto_idle_secs") && message.contains("≥ 1"),
+        "须指名 auto_idle_secs 与合法下界: {message}"
+    );
+
+    let err = load(Some(file_with_auto(None, None, None, Some(0)))).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("[session].auto_max_entries") && message.contains("≥ 1"),
+        "须指名 auto_max_entries 与合法下界: {message}"
+    );
 }
 
 #[test]

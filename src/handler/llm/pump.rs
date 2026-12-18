@@ -87,6 +87,8 @@ pub struct StreamPumpCtx {
     /// 请求日志落行凭据（守卫 + 存储句柄 + 真实上游状态）；`None` 表示本次
     /// 调用不记录（单测直调泵时零副作用）。终态补全点见 `spawn/finish.rs`。
     pub stream_log: Option<crate::handler::llm::trace::StreamLog>,
+    /// `$conversation-auto` 请求级完成守卫（正常 finish 显式完成，中断/abort 由 Drop 兜底）。
+    pub auto_guard: Option<crate::service::session_identity::AutoCompletionGuard>,
 }
 
 /// 流泵结束时的可观测结果（单测断言用）。

@@ -1136,5 +1136,6 @@ fn drop_headers_error_messages_name_default_target_path() {
     );
 }
 
+mod conversation_auto;
 /// 构造单条 body 规则声明的 TOML（协议与规则体由调用方给出）。
 mod replace;

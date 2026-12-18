@@ -75,6 +75,7 @@ async fn pump_secret_text_frame(secret: &str) -> (Vec<String>, Arc<GatewayMetric
         init_conv: None,
         req_model: String::new(),
         stream_log: None,
+        auto_guard: None,
     };
     let (_outcome, frames) = collect_pump(upstream, ctx).await;
     server.abort();
@@ -310,6 +311,7 @@ async fn pump_sse_with_vault_minted(
         init_conv: None,
         req_model: String::new(),
         stream_log: None,
+        auto_guard: None,
     };
     let (_outcome, frames) = collect_pump(upstream, ctx).await;
     server.abort();
@@ -850,6 +852,7 @@ async fn pump_raw_sse_with_metrics(
         init_conv: None,
         req_model: String::new(),
         stream_log: None,
+        auto_guard: None,
     };
     let (_outcome, frames) = collect_pump(upstream, ctx).await;
     server.abort();
@@ -1004,6 +1007,7 @@ async fn passthrough_response(
         max_bytes,
         &metrics,
         &scope,
+        None,
     )
     .await;
     let status = resp.status();

@@ -8,7 +8,8 @@ use {super::*, crate::config::SessionHeaders};
 fn session_section_flows_through_outcome_into_config() {
     let file = TempFile::new(
         "session.toml",
-        "[session]\nheaders = [\"x-client-session\", \"x-client-tenant\"]\nalias_max_entries = 2048\n",
+        "[session]\nheaders = [\"x-client-session\", \"x-client-tenant\"]\nalias_max_entries = 2048\n\
+         auto_idle_secs = 45\nauto_max_entries = 2048\n",
     );
     let mut env = with_config_file(&file);
     let outcome = apply_config_file(&mut env).expect("文件层须应用成功");
@@ -27,6 +28,8 @@ fn session_section_flows_through_outcome_into_config() {
         )
     );
     assert_eq!(declared.alias_max_entries, Some(2048));
+    assert_eq!(declared.auto_idle_secs, Some(45));
+    assert_eq!(declared.auto_max_entries, Some(2048));
 
     let cfg = Config::load_from_with_file(&env, outcome).expect("合并后配置须可加载");
     assert_eq!(
@@ -37,6 +40,8 @@ fn session_section_flows_through_outcome_into_config() {
         ]
     );
     assert_eq!(cfg.session_alias_max_entries, 2048);
+    assert_eq!(cfg.session_auto_idle_secs, 45);
+    assert_eq!(cfg.session_auto_max_entries, 2048);
     assert_eq!(cfg.session_headers.primary(), "x-client-session");
 
     // 文件专属：值不进 env map，逐键合并跳过。
@@ -54,7 +59,12 @@ fn session_mappings_are_file_only_scalars_not_structure_roots() {
         !FILE_ONLY_KEYS.contains(&"session"),
         "session 不得登记为文件专属结构键根"
     );
-    for key in ["session.headers", "session.alias_max_entries"] {
+    for key in [
+        "session.headers",
+        "session.alias_max_entries",
+        "session.auto_idle_secs",
+        "session.auto_max_entries",
+    ] {
         let mapping = mapping_for(key).unwrap_or_else(|| panic!("{key} 须在封闭映射表中"));
         assert!(
             matches!(mapping.target, MappingTarget::FileOnly),
@@ -65,7 +75,7 @@ fn session_mappings_are_file_only_scalars_not_structure_roots() {
             "{key} 不得声明 env 显式名"
         );
     }
-    assert_eq!(MAPPINGS.len(), 48, "封闭映射表须仍恰 48 行");
+    assert_eq!(MAPPINGS.len(), 50, "封闭映射表须仍恰 50 行");
     assert!(
         !MAPPINGS.iter().any(|m| m.key.starts_with("pii_scope.")
             && m.key != "pii_scope.mode"
@@ -90,6 +100,14 @@ fn absent_session_section_keeps_defaults() {
         cfg.session_alias_max_entries,
         crate::config::env_parse::session::SESSION_ALIAS_MAX_ENTRIES_DEFAULT
     );
+    assert_eq!(
+        cfg.session_auto_idle_secs,
+        crate::config::env_parse::session::SESSION_AUTO_IDLE_SECS_DEFAULT
+    );
+    assert_eq!(
+        cfg.session_auto_max_entries,
+        crate::config::env_parse::session::SESSION_AUTO_MAX_ENTRIES_DEFAULT
+    );
 }
 
 #[test]
@@ -112,6 +130,10 @@ fn header_chain_validation_fails_closed_at_startup() {
         ("[session]\nheaders = \"x-a\"\n", "headers"),
         ("[session]\nalias_max_entries = 0\n", "alias_max_entries"),
         ("[session]\nalias_max_entries = -1\n", "alias_max_entries"),
+        ("[session]\nauto_idle_secs = 0\n", "auto_idle_secs"),
+        ("[session]\nauto_idle_secs = -1\n", "auto_idle_secs"),
+        ("[session]\nauto_max_entries = 0\n", "auto_max_entries"),
+        ("[session]\nauto_max_entries = -1\n", "auto_max_entries"),
     ] {
         let file = TempFile::new("session-invalid.toml", content);
         let mut env = with_config_file(&file);

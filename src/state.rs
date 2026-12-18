@@ -74,6 +74,8 @@ pub struct AppState {
     /// 会话别名表：上游标识（`conversation.id`/`response.id`）→ canonical 会话键
     /// （租户分域、跨请求共享；`request` 模式同样可用，仅不建会话作用域）。
     pub session_alias_map: Arc<crate::service::redaction::SessionAliasMap>,
+    /// 进程内自动会话 id 状态表（`$conversation-auto` 无锚点兜底；重启丢失）。
+    pub conversation_auto: Arc<crate::service::session_identity::ConversationAutoRegistry>,
     /// 会话键/租户指纹 HMAC 密钥（进程内随机、跨请求稳定；不落盘、不进日志）。
     pub conversation_secret: Arc<[u8]>,
     /// 失败/审批通知统一有界 spool（单 Bot + 有界队列 + 常驻消费者）。
@@ -115,6 +117,7 @@ impl std::fmt::Debug for AppState {
             .field("detector", &self.detector)
             .field("conversation_scope_store", &self.conversation_scope_store)
             .field("session_alias_map", &self.session_alias_map)
+            .field("conversation_auto", &self.conversation_auto)
             .field("conversation_secret", &"[redacted]")
             .field("notify", &self.notify)
             .field("command", &self.command)
@@ -232,6 +235,13 @@ impl AppState {
             crate::service::redaction::SessionAliasMap::new(config.session_alias_max_entries)
                 .with_metrics(gateway_metrics.clone()),
         );
+        let conversation_auto = Arc::new(
+            crate::service::session_identity::ConversationAutoRegistry::new(
+                config.session_auto_idle_secs,
+                config.session_auto_max_entries,
+                gateway_metrics.clone(),
+            ),
+        );
         let command = Arc::new(crate::service::command::CommandRuntime::new(
             config.command.clone(),
             &config.data_dir,
@@ -264,6 +274,7 @@ impl AppState {
             detector,
             conversation_scope_store,
             session_alias_map,
+            conversation_auto,
             conversation_secret,
             notify,
             command,

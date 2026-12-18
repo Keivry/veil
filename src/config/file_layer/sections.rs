@@ -199,7 +199,7 @@ pub struct PiiScopeSection {
     pub max_conversations: Option<usize>,
 }
 
-/// `[session]`：唯一会话头链与别名表容量（文件专属，无 env 名）。
+/// `[session]`：唯一会话头链、别名表容量与自动会话参数（文件专属，无 env 名）。
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSection {
@@ -207,6 +207,10 @@ pub struct SessionSection {
     pub headers: Option<Vec<String>>,
     /// 别名表容量（按条目计，≥1，缺省 1024）。
     pub alias_max_entries: Option<usize>,
+    /// 自动会话 id 空闲复用窗口秒数（`u64`，≥1，缺省 30）。
+    pub auto_idle_secs: Option<u64>,
+    /// 自动会话状态表容量（`usize`，≥1，缺省 1024）。
+    pub auto_max_entries: Option<usize>,
 }
 
 /// `[llm]`：LLM 网关域；`upstreams` 为端口表（端口字符串 → URL）。

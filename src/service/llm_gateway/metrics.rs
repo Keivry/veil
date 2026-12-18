@@ -119,6 +119,12 @@ pub struct GatewayMetrics {
     session_bind_miss: AtomicU64,
     /// `$conversation` 实际展开为服务端锚点域分离 HMAC 的累计次数。
     session_outbound_hmac: AtomicU64,
+    /// `$conversation-auto` 实际生成新自动会话 id 的累计次数（含全在途临时 id）。
+    conversation_auto_generated: AtomicU64,
+    /// `$conversation-auto` 复用所在 key 当前 id 的累计次数。
+    conversation_auto_reused: AtomicU64,
+    /// 需要自动兜底但 `ConnectInfo` 缺失而跳过的请求累计次数（每请求至多一次）。
+    conversation_auto_skipped_missing_peer: AtomicU64,
 }
 
 impl Default for GatewayMetrics {
@@ -150,6 +156,9 @@ impl Default for GatewayMetrics {
             session_alias_evict: AtomicU64::new(0),
             session_bind_miss: AtomicU64::new(0),
             session_outbound_hmac: AtomicU64::new(0),
+            conversation_auto_generated: AtomicU64::new(0),
+            conversation_auto_reused: AtomicU64::new(0),
+            conversation_auto_skipped_missing_peer: AtomicU64::new(0),
         }
     }
 }
@@ -357,5 +366,33 @@ impl GatewayMetrics {
 
     pub fn session_outbound_hmac_count(&self) -> u64 {
         self.session_outbound_hmac.load(Ordering::Relaxed)
+    }
+
+    pub fn record_conversation_auto_generated(&self) {
+        self.conversation_auto_generated
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_conversation_auto_reused(&self) {
+        self.conversation_auto_reused
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_conversation_auto_skipped_missing_peer(&self) {
+        self.conversation_auto_skipped_missing_peer
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn conversation_auto_generated_count(&self) -> u64 {
+        self.conversation_auto_generated.load(Ordering::Relaxed)
+    }
+
+    pub fn conversation_auto_reused_count(&self) -> u64 {
+        self.conversation_auto_reused.load(Ordering::Relaxed)
+    }
+
+    pub fn conversation_auto_skipped_missing_peer_count(&self) -> u64 {
+        self.conversation_auto_skipped_missing_peer
+            .load(Ordering::Relaxed)
     }
 }
