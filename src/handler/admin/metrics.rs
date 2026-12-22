@@ -78,6 +78,14 @@ pub(super) fn admin_metrics_body(state: &AppState, range: Option<&str>) -> serde
         .lock()
         .map(|t| (t.overflow_count(), t.entry_count()))
         .unwrap_or((0, 0));
+    let (lease_size, lease_granted, lease_hit) = state
+        .approval_leases
+        .lock()
+        .map(|mut table| {
+            let size = table.len_active(std::time::Instant::now());
+            (size, table.granted_total(), table.hit_total())
+        })
+        .unwrap_or((0, 0, 0));
     let samples = state.admin_state().sampler.top_n(20);
     let mut body = json!({
         "ok": true,
@@ -114,6 +122,9 @@ pub(super) fn admin_metrics_body(state: &AppState, range: Option<&str>) -> serde
         "dropped": snap.dropped,
         "approval_decision_overflow_total": decision_overflow,
         "decision_table_size": decision_size,
+        "credential_lease_table_size": lease_size,
+        "credential_lease_granted_total": lease_granted,
+        "credential_lease_hit_total": lease_hit,
         "upstream_read_errors": gm.upstream_read_error_count(),
         "admin_rate_evicted": gm.admin_rate_evicted_count(),
         "aggs_evicted": snap.aggs_evicted,

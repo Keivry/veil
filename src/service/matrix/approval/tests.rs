@@ -262,6 +262,10 @@ async fn lock_clears_all_without_residue_and_reports_clear_state() {
         lock.contains("未决 0 单已按拒绝落定"),
         "lock 须报告按拒绝落定的票数: {lock}"
     );
+    assert!(
+        lock.contains("审批租约 0 条"),
+        "lock 须报告审批租约清理条数: {lock}"
+    );
     let status = MatrixBot::handle_text_command_full(
         &gw,
         TextCommand::Status,
@@ -291,7 +295,9 @@ impl GatewayCleanup for CachedCleanup {
         super::super::LockCleanupReport::default()
     }
 
-    fn forget_cleanup(&self) -> usize { 0 }
+    fn forget_cleanup(&self) -> super::super::ForgetCleanupReport {
+        super::super::ForgetCleanupReport::default()
+    }
 }
 
 #[tokio::test]
@@ -451,6 +457,7 @@ async fn non_member_forget_text_dropped_without_receipt() {
     .await
     .expect("白名单成员 forget secrets 须照常回执");
     assert!(reply.contains("已清除"), "{reply}");
+    assert!(reply.contains("0 条审批租约"), "{reply}");
 }
 
 #[tokio::test]

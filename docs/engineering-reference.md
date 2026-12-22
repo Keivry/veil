@@ -46,9 +46,11 @@
   即 env 胜并记一条冲突 warn；否则取文件声明值；两处皆缺取内建默认。**文件专属**概念的进程 env 面恒空，文件恒胜。
   文件不引入新概念：下表每个键都对应一个白名单 env 名或一个文件专属概念；例外为三处声明式结构化分节
   ——`[llm.upstreams]`（按端口展开为 `LLM_<port>`）、`[llm.targets]`（文件专属上游目标覆盖，无 env 对应源，见下）与 `[command]`（文件专属下游命令配置，见 command-api 规格）
-  ——以及六个文件专属标量键 `request_log.enabled`/`request_log.retention_days`/`session.headers`/
-  `session.alias_max_entries`/`session.auto_idle_secs`/`session.auto_max_entries`（无 env 对应源，
-  进程 env 置位不生效；`session.*` 的值经 `FileLayerOutcome.session` 直达 `Config`，不参与逐键合并）。
+  ——以及八个文件专属标量键 `request_log.enabled`/`request_log.retention_days`/`session.headers`/
+  `session.alias_max_entries`/`session.auto_idle_secs`/`session.auto_max_entries`/
+  `credential.approval.lease_secs`/`credential.approval.lease_max_uses`（无 env 对应源，
+  进程 env 置位不生效；`session.*` 经 `FileLayerOutcome.session`、`credential.approval.lease_*`
+  经 `FileLayerOutcome.credential_approval` 直达 `Config`，不参与逐键合并）。
 - 过滤边界：白名单过滤只作用于 `Config::from_env` 收集到的**进程 env**；`Config::load_from(&HashMap)` 与文件层
   「映射为规范名后注入」的通道**保持不变**（文件值到达 `Config` 的唯一路径即该注入），故测试/脚本经 map
   注入的键不受过滤影响。
@@ -71,7 +73,7 @@
 - 示例：`examples/veil.toml`（各分节代表键 + 中文注释；不含密钥类键，`0644` 权限即可加载）。
 
 文件 schema 键表（TOML 分节写法；键集由锁步测试与 `src/config/file_layer/mod.rs` 的封闭映射表逐项绑定，
-`llm.targets`/`command`/`server` 为文件专属键根，`request_log.enabled`/`request_log.retention_days`/`session.headers`/`session.alias_max_entries`/`session.auto_idle_secs`/`session.auto_max_entries` 为文件专属标量键（均无 env 对应源，增删须同步本表）。`server` 根下仅 `listen_addr` 属纯文件专属，`server.surface_mode` 有 env 映射（`VEIL_ENTRY_MODE`），故两者分别成行；
+`llm.targets`/`command`/`server` 为文件专属键根，`request_log.enabled`/`request_log.retention_days`/`session.headers`/`session.alias_max_entries`/`session.auto_idle_secs`/`session.auto_max_entries`/`credential.approval.lease_secs`/`credential.approval.lease_max_uses` 为文件专属标量键（均无 env 对应源，增删须同步本表）。`server` 根下仅 `listen_addr` 属纯文件专属，`server.surface_mode` 有 env 映射（`VEIL_ENTRY_MODE`），故两者分别成行；
 
 | 文件键 | 规范 env 名 | TOML 类型 | 说明 |
 |:--|:--|:--|:--|
@@ -89,6 +91,8 @@
 | `audit.hold_max_frames` | `AUDIT_HOLD_MAX_FRAMES` | u64 | 审计 hold 暂存 **tool 帧数**上限；须 ≥1，默认 65536。帧数预算不得由字节预算隐式推导 |
 | `credential.default_decision` | `AUTO_APPROVE` | enum `allow`/`deny`/`pending` | 未声明 `allow_mode` 的条目取用时的缺省裁决（`allow`→放行、`deny`→拒绝、`pending`→Matrix 审批）；内建默认 `allow` |
 | `credential.approval.block_wait` | `CREDENTIAL_BLOCK_WAIT` | bool | 凭据审批 300s 阻塞双模开关 |
+| `credential.approval.lease_secs` | `（文件专属）` | u64，`0`=禁用 | 未注册审批短期租约时长（秒，文件专属，无 env 对应源）；缺省 `0` 禁用，>0 启用；仅 `unenrolled_default_pending` 审批 `✅` 且成功取库后签发 |
+| `credential.approval.lease_max_uses` | `（文件专属）` | usize | 单个租约最多命中次数（文件专属，无 env 对应源）；须 ≥1，缺省 `8`；`0` 或负数 fail-closed 拒启动 |
 | `credential.authorization.ttl_secs` | `AUTHORIZATION_TTL_SECS` | u64，`0`=无期限 | 授权窗口长度（秒）；到期转审批，不自动吊销 |
 | `credential.vault_backend` | `VEIL_KEEPASS_BACKEND` | enum `real`/`mock` | 凭据库后端；`mock` 仅 CI 逃生（生产禁用） |
 | `request_log.enabled` | `（文件专属）` | bool | 请求记录总开关（文件专属，无 env 对应源）；缺省 `true` |
@@ -367,6 +371,7 @@ curl -fsS http://127.0.0.1:8877/credential \
 - 服务端未配置对应调用方期望哈希（未 enrolled）时**默认转 Matrix 审批**
   （`202 + E_PENDING`；`[credential].default_decision = "deny"` 时直接 `403`）——未注册调用方不直接取用凭据，
   自动放行仅对已注册调用方生效。
+- 短期审批租约例外（`credential-approval-lease`，默认关闭）：`[credential.approval].lease_secs > 0` 时，仅此前同一作用域 `(caller_path, caller_hash, entry, field, use_token)` 经 Matrix `✅` 批准且成功取库签发的内存租约可免重复建票；租约命中仍逐请求校验三因子，不绕过 `deny`/`AUTO_APPROVE=false`、`hash_mismatch`、`authorization_expired`、`surface_mode = llm_only` 或 ACL，且仍受 `2s` 限流（见 §3）。`lease_secs = 0`（缺省）时与既有未注册默认转审批逐项一致；`lease_max_uses` 默认 `8` 且须 `>= 1`，`lease_max_uses = 0` 拒启动。
 - `caller_hash == VEILCTL_BINARY_HASH`（终端直调而非脚本调用）拒绝 403。
 - 自动放行三态（`[credential].default_decision` 文件枚举）：`allow` 放行 / `deny` 拒绝 / `pending` 转 Matrix 审批（哈希不一致走 `pending` 分支）；
   三态取值由配置文件承载，非法值拒启动（`src/config/env_parse/mod.rs::AutoApprove`）。
@@ -423,6 +428,7 @@ curl -fsS http://127.0.0.1:8877/credential \
   （在途或已决）。此类重试不计数、不返回 `429`，继续返回 `202 + E_PENDING` 直至终态。首次建单
   （决策表尚无该键）仍受限流；自动放行取库（不产生审批票的 `Allow`）同样始终受限流。豁免只发生在
   限流判定处，不改变建单与审批落定语义。
+- 短期审批租约命中（`credential-approval-lease`）**不属于**上述审批幂等重试豁免：租约只免建票与审批等待，不免 `2s` 调用方限流；窗口内仍返回 `429`，且 `429` 不消耗租约次数、不删除租约。
 - `/_admin/series` 的 `since` 仅接受 `[dhm]<整数>` 形态（与 `day_key`/`hour_key`/`five_min_key`
   产出同形）；非法值返回 `400 + E_BAD_REQUEST`（消息列明合法形态），**不以全量无过滤回退**
   （不接受 `i64::MIN` 哨兵）。epoch 或日期形态支持须另行交付。
@@ -663,6 +669,8 @@ veilctl revoke --name "check-mail"
 - 发送路由：审批建单走 `NotificationSink::send_text_tracked`（需真实回执——真实 `event_id` 是反应回调命中 pending 的唯一键；发送失败/取不到 id 即 fail-closed 返回 `403`，不建不可决单）；事件环/失败通知走 `notify_text` 有界 spool 的 best-effort 路径（可丢、不计回执）。二者共用同一 Bot。
 - 审批建单路径白名单：仅凭据、注册、命令、吊销（`MatrixBranch::Revoke`）四类路径经 `send_text_tracked` 以真实 `event_id` 建单；`audit-hold` 仅内存 pending（见 §6.4）、哈希变更经 best-effort `notify_text` 通知（`src/service/credential/approval.rs::notify_hash_change`），两者不建 Matrix 审批票。`unlock` 分支已删除（无建单路径，见 §8.4）。
 - 轮询语义：`202 + E_PENDING` = 已建单等待 Matrix 人工审批；客户端应轮询重试同一请求（建议指数退避），批准后重试返回凭据、拒绝后 `403`。本仓内置 Go 客户端（`veilctl/`）按契约自动轮询，并以退出码 `2` 区分「已受理未完成」（见 §5）。待审期间的幂等重试不受 `2s` 凭据限流约束（见 §3 豁免条），故 500ms 级轮询不会换来 `429`；该重试的 `202` 响应日志为 `debug` 级、文案「已受理待审批」，不再以 WARN「请求失败」记录（见 §6.12）。
+- 短期审批租约（`[credential.approval].lease_secs > 0`）：仅对未注册 `unenrolled_default_pending` 审批 `✅` 且 `query_keepass` 成功签发的内存租约生效；后续同作用域 `(caller_path, caller_hash, entry, field, use_token)` 命中时直接取库返回 `200`，默认异步 `202` 与 `block_wait` 阻塞两模式均不建票、不阻塞，且仍受 `2s` 限流（`429` 不消耗租约次数）。租约表有界 `4096`、仅内存、进程重启丢失；`lock`/`forget`/成功 `reload` 清空全部，`revoke`/`revoke/emergency`/哈希变更 `❎` 禁用按调用方清除，失败 `reload` 保留；`lock`/`forget` 回执包含 `leases_cleared`（仅计清理前未过期有效条目）。启用时 Credential 票面增加「免审租约：{lease_secs}s / 最多 {lease_max_uses} 次」事实行，不新增 reaction，`♾️` 在 `Credential` 分支仍不受理。`lease_secs = 0`（缺省）时无租约、行为与上述双模一致。
+- 租约只读观测：`/_admin/metrics` 与 SSE `metrics` 快照顶层新增 `credential_lease_table_size`（读取时清理过期后的当前活跃条目数）、`credential_lease_granted_total`（审批成功签发累计）、`credential_lease_hit_total`（租约命中消费累计）；空窗值为 `0`，租约表锁不可用/中毒时三键降级为 `0` 且不影响其余指标；指标不含调用方哈希、路径、条目、字段、明文或 token 原值。
 - 注册审批链：`POST /register-caller` 写入中立条目（`enabled=false`）后建 `MatrixBranch::Register` 审批单，复用同一双模口径（默认 `202 + E_PENDING` 抛单，阻塞模式至 `300s`）。三态落定：`✅` 置 `enabled=true` 并保留注册声明的 `allow_mode`、`♾️` 置 `enabled=true` 且 `allow_mode = allow`、`❎` 与等待超时置 `revoked=true`（fail-closed）。同一未决注册请求的重试经决策表幂等：返回同一 `202 + E_PENDING`、不重复建单、不返回 `409`；终态后重试返回终态（`✅`/`♾️` 放行、`❎`/超时 `403`），与 §5 revoke `202` 轮询契约同口径。
 - 审批 reaction 四分支受理矩阵（常量 → 动作全局唯一，分支只决定受不受理）：
 
@@ -1421,16 +1429,16 @@ MUST NOT 声称已实现或已验证。残余限制（三项）：① 网关**�
   在其自身 `300s` 阻塞超时前不被回收（`HashChange` 仅作原因标签、不建票）；
   两口径对矩阵侧票与内存侧 `PendingApprovals` 一致适用。
 - 文本指令 `lock`/`forget` 经网关侧清理接线：
-  `lock` 清口令缓存 + KeePass 会话 + TPM 派生主密码缓存（清除并零化，**不阻止下次取用**——再次取用仍经 TPM 解封）+ 内存/矩阵 pending + PII 会话作用域（`pii_scope_mode = conversation` 时的跨请求共享存储，`request` 模式无该存储、回执报 `0`）；`forget` 清 token 映射并以真实条数回执。
-  明确不在 `lock` 清理范围的两项：`DecisionTable`（已落定的审批结论，条目本身按 TTL 自然过期，清它等于让「已批准」变成「无记录」）与 `previous_response_map`（只存 HMAC 派生会话键、不含明文 PII 或口令材料）。清理范围以 `service::matrix::GatewayCleanup::lock_cleanup` 的 `LockCleanupReport` 为准，回执条数取自其真实返回值。发送者须经与 reaction 相同的白名单判定（`[audit].approval_whitelist`）；非成员发送的 `lock`/`status`/`forget` 在指令解析前被丢弃（`debug` 日志），不产生回执。
+  `lock` 清口令缓存 + KeePass 会话 + TPM 派生主密码缓存（清除并零化，**不阻止下次取用**——再次取用仍经 TPM 解封）+ 内存/矩阵 pending + PII 会话作用域（`pii_scope_mode = conversation` 时的跨请求共享存储，`request` 模式无该存储、回执报 `0`）+ 会话别名表 + 短期审批租约；`forget` 清 token 映射与短期审批租约，并以 `ForgetCleanupReport { vault_cleared, leases_cleared }` 分别真实回执。`lock` 报告的 `leases_cleared` 与 `forget` 的 `leases_cleared` 均只计清理前未过期的有效租约条目（过期条目不计）。
+  明确不在 `lock` 清理范围的两项：`DecisionTable`（已落定的审批结论，条目本身按 TTL 自然过期，清它等于让「已批准」变成「无记录」）与 `previous_response_map`（只存 HMAC 派生会话键、不含明文 PII 或口令材料）；**短期审批租约在清理范围内**。清理范围以 `service::matrix::GatewayCleanup::lock_cleanup` 的 `LockCleanupReport` 为准，回执条数取自其真实返回值。发送者须经与 reaction 相同的白名单判定（`[audit].approval_whitelist`）；非成员发送的 `lock`/`status`/`forget` 在指令解析前被丢弃（`debug` 日志），不产生回执。
 
 **KeePass 热重载（`POST /reload`、Unix `SIGHUP`、`veilctl reload`）**：三种触发面调用同一实现，失败不改变旧快照的服务状态。
 
 - 鉴权与暴露面：`POST /reload` 是顶层路由（不占 `/_admin` 八路由表）；仅接受 `X-Admin-Token` 请求头，`__Host-admin_token` Cookie 与 query token 恒 `401`（写端点不接受 Cookie 通道，消除 CSRF 面）；非 `POST` 返回 `405`；管理面未启用（`[admin].enabled = false` 或 `OBSERVABILITY_ADMIN_TOKEN` 为空）时与 `/_admin*` 同门禁返回 `404`。与通用 admin 数据接口共用 `10/min`/IP 桶且限流先于鉴权，超限 `429` + `Retry-After`。
 - 库选择：重载重新解析 `db_dir`，恰一个 `.kdbx` 才继续（同名 `.key` 重新读取，允许重命名或替换单个库文件）；零个或目录不存在（`ENOENT`，如卷未挂载）为 `503`（`E_UNAVAILABLE`）；目录存在但读取失败（权限等非 `ENOENT`）为 `500`（`E_KEEPASS`）；多于一个 `409`（`E_CONFLICT`）并指名候选、不重载。这比启动期「排序取末位」更严格，避免误加载备份/测试库。
-- 全有或全无：与取用共用同一 permit-1 串行点；解密成功后才原子替换内存快照，读文件/TPM 解封/主密码派生/解密任一失败保留旧快照，且不清 token 映射。
-- 方案 B（token 失效）：成功替换后清空全局凭据 token 映射并推进代际，旧 token 不再还原、同一明文重查得到新 token 且编号不复用；失败不清。重载与 token 铸造之间允许极短窗口的过度失效，不承诺跨线程线性化。
-- 清理范围与 `lock` 的差异：重载**不**清理审批 pending、PII 会话作用域、会话别名表（这些仅 `lock` 清）；重载失败不发 Matrix 失败通知。
+- 全有或全无：与取用共用同一 permit-1 串行点；解密成功后才原子替换内存快照，读文件/TPM 解封/主密码派生/解密任一失败保留旧快照，且不清 token 映射与短期审批租约。
+- 方案 B（token 失效）：成功替换后清空全局凭据 token 映射并推进代际，旧 token 不再还原、同一明文重查得到新 token 且编号不复用；同时清空全部短期审批租约（未注册调用方需重新审批）。失败不清 token 与租约。重载与 token 铸造之间允许极短窗口的过度失效，不承诺跨线程线性化。
+- 清理范围与 `lock` 的差异：重载**不**清理审批 pending、PII 会话作用域、会话别名表（这些仅 `lock` 清）；重载成功清空短期审批租约、失败保留；重载失败不发 Matrix 失败通知。
 - TPM 主密码：重载为按**当前** seal 重新解封，会先清主密码缓存；若本次已解封成功则缓存保留本次新派生值，失败不回退旧派生值。这不属于 `lock` 式清理，pending/PII/别名均不受影响。
 - 竞争与在途：`lock` 在重载解密期间清空快照时，重载在替换前放弃并返回 `409`，MUST NOT 在 `lock` 之后写回快照；冷缓存取用解密期间发生 `lock` 时，该次取用返回 `503`（`E_UNAVAILABLE`，message「KeePass 已锁定」）且不回填快照。在途对话的响应可能收到字面 token（客户端应重查凭据），条目被重查之前其旧明文在请求侧不再脱敏（与进程启动、`forget` 后一致）。
 
@@ -1446,15 +1454,17 @@ MUST NOT 声称已实现或已验证。残余限制（三项）：① 网关**�
 | 无 `.kdbx`（含目录不存在） | 503 | `E_UNAVAILABLE` |
 | 目录不可读、读文件/派生/解密失败 | 500 | `E_KEEPASS` |
 
-`500` 的对外 message 固定为「内部错误」，具体原因只进日志；不引入 `400`。成功响应为 `200` JSON，含 `ok`、`db_path`（Mock 后端为 `null`）、`tokens_invalidated`（本次作废的映射条数）、`elapsed_ms`（从进入编排到替换与作废完成的整数毫秒，含等待 permit 的时间）。信号触发遇到进行中重载时记 warn 并跳过；`veilctl reload` 按 HTTP 状态映射退出码，`PROXY_ADMIN_TOKEN` 仅属客户端，不是 veil 服务端 env。本变更不新增配置键，服务端 9 项 env 白名单不变，`GET /health` 与 `/_admin/health` 的字段集合不变。
+`500` 的对外 message 固定为「内部错误」，具体原因只进日志；不引入 `400`。成功响应为 `200` JSON，含 `ok`、`db_path`（Mock 后端为 `null`）、`tokens_invalidated`（本次作废的映射条数）、`elapsed_ms`（从进入编排到替换与作废完成的整数毫秒，含等待 permit 的时间）；响应字段集合保持不变。信号触发遇到进行中重载时记 warn 并跳过；`veilctl reload` 按 HTTP 状态映射退出码，`PROXY_ADMIN_TOKEN` 仅属客户端，不是 veil 服务端 env。本变更不新增配置键，服务端 9 项 env 白名单不变，`GET /health` 与 `/_admin/health` 的字段集合不变。
 
 清理范围对比（`lock` / `forget` / `reload`）：
 
-| 动作 | KeePass 快照 | token 映射 | TPM 主密码缓存 | 审批 pending | PII 会话作用域 | 会话别名 |
-|:--|:--|:--|:--|:--|:--|:--|
-| `lock` | 清 | 清 | 清（并零化） | 清 | 清 | 清 |
-| `forget` | 保留 | 清 | 保留 | 保留 | 保留 | 保留 |
-| `reload` | 成功时原子替换；失败保留 | 成功时清空并推进代际；失败保留 | 重载前清以便按当前 seal 重新解封；失败不回退旧派生值 | 保留 | 保留 | 保留 |
+| 动作 | KeePass 快照 | token 映射 | TPM 主密码缓存 | 审批 pending | PII 会话作用域 | 会话别名 | 短期审批租约 |
+|:--|:--|:--|:--|:--|:--|:--|:--|
+| `lock` | 清 | 清 | 清（并零化） | 清 | 清 | 清 | 清（`leases_cleared`，仅计未过期有效条目） |
+| `forget` | 保留 | 清 | 保留 | 保留 | 保留 | 保留 | 清（`ForgetCleanupReport.leases_cleared`，仅计未过期有效条目） |
+| `reload` | 成功时原子替换；失败保留 | 成功时清空并推进代际；失败保留 | 重载前清以便按当前 seal 重新解封；失败不回退旧派生值 | 保留 | 保留 | 保留 | 成功时清空全部；失败保留 |
+
+- 吊销与哈希变更按调用方清除租约：`revoke_caller`（常规吊销、`revoke_caller_with_approval` 批准后与 `POST /revoke/emergency` 成功路径复用）成功落盘后按 `caller_path` 清除该调用方全部短期审批租约；`approve_hash_change` 仅在 `HashChangeOutcome::Disable` 成功落定后按 `caller_path` 清除，`ApproveAlways`/`DemoteManual` 与失败路径不清。其他调用方租约不受影响。
 
 - `MatrixBranch::Unlock` 已删除：`unlock`/`解锁` 前缀原因在 `from_reason` 直接返回错误，
   `record_pending` fail-closed（不建一张永远不可决的票）。

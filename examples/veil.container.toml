@@ -73,6 +73,10 @@ vault_backend = "real"
 [credential.approval]
 # true 时取用阻塞至审批终态（超时口径固定 300s）；false = 202 建单即返回（缺省）。
 block_wait = false
+# 未注册审批短期租约时长（秒，文件专属，无 env 名）：0 = 禁用（缺省）；>0 时仅未注册审批 ✅ 且成功取库后签发。
+lease_secs = 0
+# 单个短期租约最多可命中次数（文件专属，无 env 名；须 >= 1，缺省 8）；0 或负数拒启动。
+lease_max_uses = 8
 
 [credential.authorization]
 # 授权窗口秒数；0 = 无期限（缺省）。

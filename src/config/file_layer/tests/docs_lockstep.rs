@@ -3,7 +3,7 @@
 //! schema 与密钥门禁。任一侧漂移即 `cargo test` 失败。
 //!
 //! 本变更（`rename-config-fields`）的三项不变量同步点：
-//! 1. §1 点键表全量重排为迁移后布局（53 行 = MAPPINGS 50 + 文件专属键根 3）；
+//! 1. §1 键表全量重排为迁移后布局（55 行 = MAPPINGS 52 + 文件专属键根 3）；
 //! 2. 结构键清单仍为 `llm.targets` / `command` / `server`（`[audit]` / `[credential]` /
 //!    `[request_log]` 有 env 映射，**不进**）；
 //! 3. 迁移 env 并集移出两个会话规范名后恰 47（旧名告警集合已随 0.2.0 移除，不再叠加）。
@@ -581,6 +581,8 @@ fn example_comments_are_complete_and_accurate() {
             "auto_idle_secs",
             "auto_max_entries",
             "block_wait",
+            "lease_secs",
+            "lease_max_uses",
             "params.chat.replace",
             "header_replace",
         ] {

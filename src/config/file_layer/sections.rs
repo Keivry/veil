@@ -152,6 +152,10 @@ pub struct CredentialSection {
 pub struct CredentialApprovalSection {
     /// `true` 时取用阻塞至审批终态（超时口径固定 300s）。
     pub block_wait: Option<bool>,
+    /// 未注册审批短期租约时长（秒）；`0` = 禁用，缺省 `0`。
+    pub lease_secs: Option<u64>,
+    /// 单个租约最多命中次数；须 `>= 1`，缺省 `8`。
+    pub lease_max_uses: Option<usize>,
 }
 
 /// `[credential.authorization]`。

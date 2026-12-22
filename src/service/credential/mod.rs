@@ -25,6 +25,7 @@ use {
 pub mod approval;
 pub mod auth;
 pub mod decision;
+pub mod lease;
 pub mod ratelimit;
 pub mod register_map;
 pub mod vault_ops;
@@ -66,6 +67,8 @@ pub trait AppStateParts {
     fn approval(&self) -> &Arc<matrix::MatrixApproval>;
     /// 受管审批决策表（进程级 `static` 已移除），所有决策读写经此访问。
     fn decisions(&self) -> &Arc<std::sync::Mutex<approval::DecisionTable>>;
+    /// 未注册审批短期租约表（进程内存、重启丢失；容量与过期由表自身约束）。
+    fn approval_leases(&self) -> &Arc<std::sync::Mutex<lease::ApprovalLeaseTable>>;
     fn http_client(&self) -> &Arc<reqwest::Client>;
     fn vault(&self) -> &Arc<credential_vault::CredentialVault>;
     fn credential_hits(&self) -> &Arc<tokio::sync::Mutex<RateTable>>;
@@ -78,6 +81,13 @@ pub trait AppStateParts {
     fn command(&self) -> &Arc<crate::service::command::CommandRuntime>;
     /// TPM 运行期健康快照（后台周期探测写入，此处只读）。
     fn tpm_health(&self) -> &Arc<crate::service::tpm::TpmHealthCache>;
+    /// 按 `caller_path` 清除短期审批租约并返回删除条数；锁不可用时按 0。
+    fn clear_caller_leases(&self, caller_path: &str) -> usize {
+        self.approval_leases()
+            .lock()
+            .map(|mut table| table.remove_caller(caller_path))
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -577,6 +587,9 @@ mod tests {
         assert!(!out.sqlite_ok, "降级须与 sqlite_error 成对出现");
     }
 }
+
+#[cfg(test)]
+mod credential_lease_tests;
 
 #[cfg(test)]
 mod authorization_ttl_tests {

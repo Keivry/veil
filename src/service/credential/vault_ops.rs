@@ -660,6 +660,10 @@ pub async fn revoke_caller(state: &impl AppStateParts, key: &str) -> Result<Regi
     };
     persist_registry_bytes(state.registry_path(), bytes).await;
     drop(save_guard);
+    let leases_cleared = state.clear_caller_leases(&view.caller_path);
+    if leases_cleared > 0 {
+        tracing::info!("revoke 清理审批租约 {leases_cleared} 条");
+    }
     Ok(view)
 }
 
@@ -772,6 +776,12 @@ pub async fn approve_hash_change(
     };
     persist_registry_bytes(state.registry_path(), bytes).await;
     drop(save_guard);
+    if matches!(outcome, HashChangeOutcome::Disable) {
+        let leases_cleared = state.clear_caller_leases(&caller_path);
+        if leases_cleared > 0 {
+            tracing::info!("hash-change 禁用清理审批租约 {leases_cleared} 条");
+        }
+    }
     notify_hash_change(
         state,
         &caller_path,

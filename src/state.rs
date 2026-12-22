@@ -48,6 +48,8 @@ pub struct AppState {
     pub approval: Arc<crate::service::matrix::MatrixApproval>,
     /// 受管审批决策表（替代原 `approval.rs` 进程级 `static`）。
     pub decisions: Arc<Mutex<crate::service::credential::approval::DecisionTable>>,
+    /// 未注册审批短期租约表（进程内存，重启/清理即丢失）。
+    pub approval_leases: Arc<Mutex<crate::service::credential::lease::ApprovalLeaseTable>>,
     pub credential_hits: Arc<tokio::sync::Mutex<crate::service::RateTable>>,
     pub register_hits: Arc<tokio::sync::Mutex<crate::service::RateTable>>,
     pub gateway_metrics: Arc<crate::service::llm_gateway::GatewayMetrics>,
@@ -103,6 +105,7 @@ impl std::fmt::Debug for AppState {
             .field("pending", &self.pending)
             .field("approval", &self.approval)
             .field("decisions", &self.decisions)
+            .field("approval_leases", &"ApprovalLeaseTable(mutex)")
             .field("credential_hits", &self.credential_hits)
             .field("register_hits", &self.register_hits)
             .field("gateway_metrics", &self.gateway_metrics)
@@ -260,6 +263,9 @@ impl AppState {
             decisions: Arc::new(Mutex::new(
                 crate::service::credential::approval::DecisionTable::default(),
             )),
+            approval_leases: Arc::new(Mutex::new(
+                crate::service::credential::lease::ApprovalLeaseTable::default(),
+            )),
             credential_hits: Arc::new(tokio::sync::Mutex::new(crate::service::RateTable::new())),
             register_hits: Arc::new(tokio::sync::Mutex::new(crate::service::RateTable::new())),
             gateway_metrics,
@@ -301,13 +307,19 @@ impl AppState {
         self
     }
 
-    /// 显式重载 KeePass 快照：成功后作废全部凭据 token（方案 B）。
+    /// 显式重载 KeePass 快照：成功后作废全部凭据 token（方案 B）并清空短期审批租约。
     /// `Ok(None)`（Mock/测试后端）同样视为成功并作废 token。
-    /// 失败时后端保证旧快照仍在；本函数不触碰 pending/PII/会话别名。
+    /// 失败时后端保证旧快照仍在；本函数不触碰 pending/PII/会话别名且保留租约。
     pub async fn reload_keepass(&self) -> Result<ReloadReport> {
         let started = std::time::Instant::now();
         let outcome = self.keepass.reload().await?;
         let tokens_invalidated = self.vault.clear();
+        let leases_cleared = self
+            .approval_leases
+            .lock()
+            .map(|mut table| table.clear_with_now(std::time::Instant::now()))
+            .unwrap_or(0);
+        tracing::info!("KeePass 重载成功: 清空审批租约 {leases_cleared} 条");
         Ok(ReloadReport {
             db_path: outcome.map(|outcome| outcome.db_path),
             tokens_invalidated,
@@ -431,6 +443,12 @@ impl crate::service::credential::AppStateParts for AppState {
         &self.decisions
     }
 
+    fn approval_leases(
+        &self,
+    ) -> &Arc<Mutex<crate::service::credential::lease::ApprovalLeaseTable>> {
+        &self.approval_leases
+    }
+
     fn http_client(&self) -> &Arc<reqwest::Client> { &self.http_client }
 
     fn vault(&self) -> &Arc<crate::service::credential_vault::CredentialVault> { &self.vault }
@@ -477,20 +495,34 @@ impl crate::service::matrix::GatewayCleanup for AppState {
             .unwrap_or(0);
         // 别名表与会话作用域分离，但 `lock` SHALL 同时清空两表并分别报条数。
         let alias_entries_cleared = self.session_alias_map.clear();
+        let leases_cleared = self
+            .approval_leases
+            .lock()
+            .map(|mut table| table.clear_with_now(std::time::Instant::now()))
+            .unwrap_or(0);
         tracing::info!(
-            "lock 清理: 口令缓存 {vault_cleared} 条、内存待审 {pending} 条、KeePass 会话已清、TPM 主密码缓存清 {master_cleared}、PII 会话作用域 {pii_scopes_cleared} 个、会话别名 {alias_entries_cleared} 条"
+            "lock 清理: 口令缓存 {vault_cleared} 条、内存待审 {pending} 条、KeePass 会话已清、TPM 主密码缓存清 {master_cleared}、PII 会话作用域 {pii_scopes_cleared} 个、会话别名 {alias_entries_cleared} 条、审批租约 {leases_cleared} 条"
         );
         crate::service::matrix::LockCleanupReport {
             vault_cleared,
             pii_scopes_cleared,
             alias_entries_cleared,
+            leases_cleared,
         }
     }
 
-    fn forget_cleanup(&self) -> usize {
-        let cleared = self.vault.clear();
-        tracing::info!("forget 清理: token 映射 {cleared} 条");
-        cleared
+    fn forget_cleanup(&self) -> crate::service::matrix::ForgetCleanupReport {
+        let vault_cleared = self.vault.clear();
+        let leases_cleared = self
+            .approval_leases
+            .lock()
+            .map(|mut table| table.clear_with_now(std::time::Instant::now()))
+            .unwrap_or(0);
+        tracing::info!("forget 清理: token 映射 {vault_cleared} 条、审批租约 {leases_cleared} 条");
+        crate::service::matrix::ForgetCleanupReport {
+            vault_cleared,
+            leases_cleared,
+        }
     }
 }
 

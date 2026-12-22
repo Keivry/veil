@@ -16,6 +16,7 @@ use {
             notify_hash_grace_once,
         },
         decision,
+        lease::LeaseKey,
         ratelimit::check_rate,
         vault_ops::query_keepass,
     },
@@ -24,8 +25,9 @@ use {
         config::{AutoApprove, CREDENTIAL_RATE_WINDOW_SECS, EntryMode},
         error::{Result, VeilError},
         registry::CallerEntry,
-        service::matrix::CallerIdentity,
+        service::matrix::{CallerIdentity, Fact},
     },
+    std::time::Instant,
 };
 
 fn effective_secret(headers: &CredentialHeaders, body: &CredentialBody) -> Option<String> {
@@ -350,13 +352,32 @@ pub async fn handle_credential(
 
     // 审批幂等重试豁免限流：仅「本次请求会进入审批通道」且「决策表已有该
     // `pending_key` 条目（在途票或未消费终态）」时跳过 2s 限流；其余一律照常。
+    let lease_key = (unenrolled && state.config().credential_lease_secs > 0).then(|| LeaseKey {
+        caller_path: caller_path.trim().to_string(),
+        caller_hash: caller_hash.trim().to_string(),
+        entry: entry.trim().to_string(),
+        field: field
+            .as_deref()
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .map(str::to_string),
+        use_token,
+    });
+    let lease_precheck = lease_key.as_ref().is_some_and(|key| {
+        state
+            .approval_leases()
+            .lock()
+            .ok()
+            .is_some_and(|mut table| table.has_active(key, Instant::now()))
+    });
     let enters_approval = if unenrolled {
         !matches!(decision, Some(AutoApprove::Deny))
     } else {
         matches!(decision, None | Some(AutoApprove::Pending))
     };
-    let approval_retry =
-        enters_approval && decision::credential_decision_exists(state, &pending_key);
+    let approval_retry = !lease_precheck
+        && enters_approval
+        && decision::credential_decision_exists(state, &pending_key);
     if !approval_retry {
         check_rate(
             state.credential_hits(),
@@ -381,24 +402,49 @@ pub async fn handle_credential(
             field.as_deref(),
             use_token,
         )
-        .with_caller(caller);
+        .with_caller(caller)
+        .with_caller_hash(&caller_hash);
+        let mut facts = Vec::new();
         if let Some(expected) = expected_hash
             .as_deref()
             .filter(|_| reason == "hash_mismatch")
         {
-            req = req.with_facts(hash_change_fact(expected, &caller_hash));
+            facts.extend(hash_change_fact(expected, &caller_hash));
+        }
+        if reason == "unenrolled_default_pending" && state.config().credential_lease_secs > 0 {
+            facts.push(Fact {
+                label: "免审租约",
+                value: format!(
+                    "{}s / 最多 {} 次",
+                    state.config().credential_lease_secs,
+                    state.config().credential_lease_max_uses
+                ),
+            });
+        }
+        if !facts.is_empty() {
+            req = req.with_facts(facts);
         }
         req
     };
 
     // 未注册调用方默认转审批（显式 `Deny` 才拒绝），不因全局默认放行取值直接放行。
     if unenrolled {
-        return match state.config().auto_approve {
-            AutoApprove::Deny => Err(VeilError::Auth {
+        if state.config().auto_approve == AutoApprove::Deny {
+            return Err(VeilError::Auth {
                 message: "未注册调用方且自动放行=False，拒绝".to_string(),
-            }),
-            _ => approval_dual_mode(state, &approval("unenrolled_default_pending")).await,
-        };
+            });
+        }
+        if let Some(key) = lease_key.as_ref() {
+            let consumed = state
+                .approval_leases()
+                .lock()
+                .ok()
+                .is_some_and(|mut table| table.try_consume(key, Instant::now()));
+            if consumed {
+                return query_keepass(state, &entry, field.as_deref(), use_token).await;
+            }
+        }
+        return approval_dual_mode(state, &approval("unenrolled_default_pending")).await;
     }
 
     match decision {

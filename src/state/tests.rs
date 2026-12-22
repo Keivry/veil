@@ -343,6 +343,86 @@ fn state_with_keepass(backend: Arc<dyn KeePassBackend>) -> AppState {
     .with_keepass(backend)
 }
 
+fn seed_lease(
+    state: &AppState,
+    path: &str,
+    hash: &str,
+) -> crate::service::credential::lease::LeaseKey {
+    let key = crate::service::credential::lease::LeaseKey {
+        caller_path: path.to_string(),
+        caller_hash: hash.to_string(),
+        entry: "网易".to_string(),
+        field: Some("授权码".to_string()),
+        use_token: true,
+    };
+    let mut table = state.approval_leases.lock().expect("租约表锁可获取");
+    assert!(table.issue_at(key.clone(), std::time::Instant::now(), 120, 8));
+    key
+}
+
+#[tokio::test]
+async fn lock_and_forget_cleanup_clear_and_report_leases() {
+    let state = state_with_keepass(Arc::new(LockableKeePass::new(true)));
+    seed_lease(&state, "/s/lease-1.sh", "h-lease-1");
+    seed_lease(&state, "/s/lease-2.sh", "h-lease-2");
+    let report = crate::service::matrix::GatewayCleanup::lock_cleanup(&state);
+    assert_eq!(report.leases_cleared, 2, "lock 须报真实租约清理条数");
+    assert_eq!(
+        state
+            .approval_leases
+            .lock()
+            .expect("租约表锁可获取")
+            .len_active(std::time::Instant::now()),
+        0,
+        "lock 后租约表须清空"
+    );
+    let again = crate::service::matrix::GatewayCleanup::lock_cleanup(&state);
+    assert_eq!(again.leases_cleared, 0, "二次 lock 须报 0");
+
+    seed_lease(&state, "/s/lease-receipt-1.sh", "h-receipt-1");
+    seed_lease(&state, "/s/lease-receipt-2.sh", "h-receipt-2");
+    let reply = crate::service::matrix::MatrixBot::handle_text_command_full(
+        &state.approval,
+        crate::service::matrix::TextCommand::Lock,
+        &state,
+    )
+    .await
+    .expect("lock 须有回执");
+    assert!(reply.contains("审批租约 2 条"), "{reply}");
+    assert!(reply.contains("口令缓存"), "{reply}");
+
+    let reply = crate::service::matrix::MatrixBot::handle_text_command_full(
+        &state.approval,
+        crate::service::matrix::TextCommand::Forget,
+        &state,
+    )
+    .await
+    .expect("forget 须有回执");
+    assert!(reply.contains("0 条审批租约"), "{reply}");
+
+    seed_lease(&state, "/s/lease-3.sh", "h-lease-3");
+    seed_lease(&state, "/s/lease-4.sh", "h-lease-4");
+    seed_lease(&state, "/s/lease-5.sh", "h-lease-5");
+    state.vault.register("forget-secret-1234").unwrap();
+    let report = crate::service::matrix::GatewayCleanup::forget_cleanup(&state);
+    assert_eq!(report.vault_cleared, 1, "forget 须报真实 token 清理条数");
+    assert_eq!(report.leases_cleared, 3, "forget 须报真实租约清理条数");
+    assert_eq!(
+        state
+            .approval_leases
+            .lock()
+            .expect("租约表锁可获取")
+            .len_active(std::time::Instant::now()),
+        0,
+        "forget 后租约表须清空"
+    );
+    let again = crate::service::matrix::GatewayCleanup::forget_cleanup(&state);
+    assert_eq!(
+        again,
+        crate::service::matrix::ForgetCleanupReport::default()
+    );
+}
+
 #[tokio::test]
 async fn lock_cleanup_clears_vault() {
     use crate::service::matrix::{MatrixBot, MatrixBranch, TextCommand};
@@ -851,11 +931,21 @@ async fn reload_keepass_clears_vault_and_reports_count() {
     let state = state_with_keepass(backend.clone());
     state.vault.register("reload-secret-1234").unwrap();
     state.vault.register("reload-secret-5678").unwrap();
+    let lease_key = seed_lease(&state, "/s/reload.sh", "reloadhash");
     let report = state.reload_keepass().await.expect("重载须成功");
     assert_eq!(backend.reloads.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(report.tokens_invalidated, 2);
     assert_eq!(report.db_path, None);
     assert!(state.vault.is_empty(), "成功重载须作废全部 token");
+    assert_eq!(
+        state
+            .approval_leases
+            .lock()
+            .expect("租约表锁可获取")
+            .entry_snapshot(&lease_key),
+        None,
+        "成功重载须清空短期审批租约"
+    );
 }
 
 #[tokio::test]
@@ -866,11 +956,21 @@ async fn reload_keepass_failure_keeps_tokens() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let state = state_with_keepass(backend);
     let token = state.vault.register("reload-secret-9012").unwrap();
+    let lease_key = seed_lease(&state, "/s/reload-fail.sh", "reloadfail");
     assert!(state.reload_keepass().await.is_err(), "失败重载须返回错误");
     assert_eq!(
         state.vault.restore_one(&token).as_deref(),
         Some("reload-secret-9012"),
         "失败重载不得清空既有 token 映射"
+    );
+    assert!(
+        state
+            .approval_leases
+            .lock()
+            .expect("租约表锁可获取")
+            .entry_snapshot(&lease_key)
+            .is_some(),
+        "失败重载须保留短期审批租约"
     );
 }
 
@@ -1067,4 +1167,23 @@ async fn reload_keepass_leaves_pending_pii_and_aliases_intact() {
         before,
         "重载不得清理 pending / PII 会话作用域 / 会话别名"
     );
+}
+
+#[test]
+fn approval_leases_start_empty_and_debug_is_redacted_without_locking() {
+    let state = AppState::new(
+        Config::load_from(&minimal_env()).unwrap(),
+        outcome_for(Path::new("/tmp")),
+    );
+    let now = std::time::Instant::now();
+    assert_eq!(
+        state.approval_leases.lock().unwrap().len_active(now),
+        0,
+        "新构造的租约表须为空"
+    );
+
+    let _held = state.approval_leases.lock().unwrap();
+    let debug = format!("{state:?}");
+    assert!(debug.contains("approval_leases"));
+    assert!(!debug.contains("LeaseKey"));
 }

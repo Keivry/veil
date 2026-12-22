@@ -75,7 +75,7 @@ fn session_mappings_are_file_only_scalars_not_structure_roots() {
             "{key} 不得声明 env 显式名"
         );
     }
-    assert_eq!(MAPPINGS.len(), 50, "封闭映射表须仍恰 50 行");
+    assert_eq!(MAPPINGS.len(), 52, "封闭映射表须仍恰 52 行");
     assert!(
         !MAPPINGS.iter().any(|m| m.key.starts_with("pii_scope.")
             && m.key != "pii_scope.mode"

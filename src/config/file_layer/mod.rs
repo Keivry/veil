@@ -125,7 +125,7 @@ const fn env(key: &'static str, name: &'static str, names: &'static [&'static st
 }
 
 /// 文件键封闭清单（`FileConfig` 可声明键集单一真源；键与目标 env 名逐项对齐
-/// 工程参考 §1 与 `env_parse` 读取名）。恰 48 行。
+/// 工程参考 §1 与 `env_parse` 读取名）。含 52 条映射。
 const MAPPINGS: &[MappingDef] = &[
     // ── server（1）──
     env(
@@ -197,6 +197,19 @@ const MAPPINGS: &[MappingDef] = &[
         "VEIL_KEEPASS_BACKEND",
         &["VEIL_KEEPASS_BACKEND"],
     ),
+    // ── credential.approval 租约（2，文件专属标量键）──
+    MappingDef {
+        key: "credential.approval.lease_secs",
+        target: MappingTarget::FileOnly,
+        env_explicit_names: &[],
+        coercion: Coercion::Plain,
+    },
+    MappingDef {
+        key: "credential.approval.lease_max_uses",
+        target: MappingTarget::FileOnly,
+        env_explicit_names: &[],
+        coercion: Coercion::Plain,
+    },
     // ── request_log（2，文件专属标量键）──
     storage::REQUEST_LOG_ENABLED,
     storage::REQUEST_LOG_RETENTION_DAYS,
@@ -374,6 +387,9 @@ pub struct FileLayerOutcome {
     /// `[session]` 原始声明（**未校验**；[`MappingTarget::FileOnly`] 的值不进 env map，
     /// 只能经本字段直达 `Config`，由 `env_parse::session::load` 补默认并校验）。
     pub session: Option<super::env_parse::SessionFileConfig>,
+    /// `[credential.approval]` 租约原始声明（**未校验**；FileOnly 值经本字段直达
+    /// `Config`，由 `env_parse::credential_lease::load` 补默认并校验）。
+    pub credential_approval: Option<super::env_parse::CredentialLeaseFileConfig>,
 }
 
 /// 文件补充层入口：引导读取 → fail-closed 解析 → 密钥权限门禁 →
@@ -403,6 +419,14 @@ pub fn apply_config_file(env: &mut HashMap<String, String>) -> Result<FileLayerO
             auto_idle_secs: section.auto_idle_secs,
             auto_max_entries: section.auto_max_entries,
         });
+    let credential_approval = cfg
+        .credential
+        .as_ref()
+        .and_then(|section| section.approval.as_ref())
+        .map(|approval| super::env_parse::CredentialLeaseFileConfig {
+            lease_secs: approval.lease_secs,
+            lease_max_uses: approval.lease_max_uses,
+        });
     merge_entries(env, resolve_entries(&cfg)?);
     Ok(FileLayerOutcome {
         llm_targets,
@@ -410,6 +434,7 @@ pub fn apply_config_file(env: &mut HashMap<String, String>) -> Result<FileLayerO
         server_bind,
         request_log,
         session,
+        credential_approval,
     })
 }
 

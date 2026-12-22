@@ -38,12 +38,14 @@ use {
     storage::StorageParts,
 };
 
+mod credential_lease;
 mod entry_mode;
 mod keepass;
 pub(crate) mod pii_scope;
 pub(crate) mod session;
 mod storage;
 pub use {
+    credential_lease::CredentialLeaseFileConfig,
     entry_mode::{EntryMode, entry_mode_notice},
     keepass::KeepassBackendKind,
     pii_scope::PiiScopeMode,
@@ -271,10 +273,11 @@ pub struct Config {
     /// 默认保持 202 抛单（建单 + best-effort 发送即返回）。
     /// 接线：`service::credential::approval_dual_mode` 唯一读取方（接线已复核，保留）。
     pub credential_block_wait: bool,
+    pub credential_lease_secs: u64,
+    pub credential_lease_max_uses: usize,
     /// 请求日志总开关（文件专属 `[request_log].enabled`，缺省 `true`）。
     pub request_log_enabled: bool,
-    /// 请求记录保留天数（文件专属 `[request_log].retention_days`，缺省 `7`；
-    /// `0` = 不清理）。
+    /// 请求记录保留天数（文件专属 `[request_log].retention_days`，缺省 `7`；`0` = 不清理）。
     pub request_log_retention_days: u64,
 }
 
@@ -326,6 +329,7 @@ impl Config {
             outcome.server_bind,
             outcome.request_log,
             outcome.session,
+            outcome.credential_approval,
         )
     }
 
@@ -342,6 +346,7 @@ impl Config {
             None,
             crate::config::file_layer::RequestLogFileConfig::default(),
             None,
+            None,
         )
     }
 
@@ -352,6 +357,7 @@ impl Config {
         server_bind: Option<SocketAddr>,
         request_log: crate::config::file_layer::RequestLogFileConfig,
         session: Option<SessionFileConfig>,
+        credential_approval: Option<CredentialLeaseFileConfig>,
     ) -> Result<Self> {
         let get = |name: &str| env.get(name).map(|v| v.trim().to_string());
         for name in super::validate::legacy_ignored_detected(env) {
@@ -422,6 +428,7 @@ impl Config {
             auto_idle_secs: session_auto_idle_secs,
             auto_max_entries: session_auto_max_entries,
         } = session::load(session)?;
+        let lease = credential_lease::load(credential_approval)?;
         let LlmParts {
             llm_upstreams,
             llm_default_upstream,
@@ -488,6 +495,8 @@ impl Config {
             keepass_backend,
             authorization_ttl,
             credential_block_wait,
+            credential_lease_secs: lease.lease_secs,
+            credential_lease_max_uses: lease.lease_max_uses,
             request_log_enabled: request_log.enabled,
             request_log_retention_days: request_log.retention_days,
         })

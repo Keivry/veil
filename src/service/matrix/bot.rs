@@ -174,7 +174,7 @@ impl MatrixBot {
     /// 文本指令执行：`lock`→清口令缓存 + KeePass 会话 + 双 pending，回执报告
     /// 清理条数、主密码缓存状态与按拒绝落定的票数（不宣称"锁定"）；
     /// `status`→`Proxy: 主密码缓存: {已载入/未载入} | 待审批: {n} | LLM secrets: {n}`；
-    /// `forget`→清 token 映射并以真实条数回执。
+    /// `forget`→清 token 映射与短期审批租约并以真实条数回执。
     ///
     /// 审批链（注册/吊销/哈希变更）：本库只做审批单流转；
     /// 注册-批准链的实际生效（`set_enabled(true)` / 吊销落盘）由网关侧在收到
@@ -199,8 +199,9 @@ impl MatrixBot {
                 let cleared = report.vault_cleared;
                 let scopes = report.pii_scopes_cleared;
                 let aliases = report.alias_entries_cleared;
+                let leases = report.leases_cleared;
                 Some(format!(
-                    "🧹 已清除内存口令材料（口令缓存 {cleared} 条、主密码缓存: {master_state}、未决 {count} 单已按拒绝落定、PII 会话作用域 {scopes} 个、会话别名 {aliases} 条）"
+                    "🧹 已清除内存口令材料（口令缓存 {cleared} 条、主密码缓存: {master_state}、未决 {count} 单已按拒绝落定、PII 会话作用域 {scopes} 个、会话别名 {aliases} 条、审批租约 {leases} 条）"
                 ))
             }
             TextCommand::Status => {
@@ -216,10 +217,11 @@ impl MatrixBot {
                 ))
             }
             TextCommand::Forget => {
-                let cleared = cleanup.forget_cleanup();
+                let report = cleanup.forget_cleanup();
                 let decided = approval.forget_decided().await;
                 Some(format!(
-                    "🧹 已清除 {cleared} 个 LLM 密码映射（另清 {decided} 个已决审批单）"
+                    "🧹 已清除 {} 个 LLM 密码映射、{} 条审批租约（另清 {decided} 个已决审批单）",
+                    report.vault_cleared, report.leases_cleared
                 ))
             }
             TextCommand::Unknown => None,

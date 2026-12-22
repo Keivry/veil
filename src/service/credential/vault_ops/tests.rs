@@ -11,6 +11,7 @@ fn file_len_redline() {
 }
 
 mod hardening;
+mod lease;
 mod retry;
 mod rollback;
 mod ttl;

@@ -110,8 +110,14 @@ async fn b5_snapshot_shape_matches_series_and_empty_window_ok() {
             "chat_tail_lenient.{field} 须数值零: {body}"
         );
     }
-    // 审批决策表只读观测键存在且为数值（空窗零值）。
-    for field in ["approval_decision_overflow_total", "decision_table_size"] {
+    // 审批决策表与短期审批租约只读观测键存在且为数值（空窗零值）。
+    for field in [
+        "approval_decision_overflow_total",
+        "decision_table_size",
+        "credential_lease_table_size",
+        "credential_lease_granted_total",
+        "credential_lease_hit_total",
+    ] {
         assert_eq!(
             body[field].as_u64(),
             Some(0),

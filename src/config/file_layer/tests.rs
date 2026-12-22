@@ -188,7 +188,7 @@ fn capture_apply(env: &mut HashMap<String, String>) -> Vec<String> {
     capture.take()
 }
 
-/// 全键样例（迁移后布局；每节至少一个键，覆盖全部 48 个映射键的文字形态）。
+/// 全键样例（迁移后布局；每节至少一个键，覆盖全部映射键的文字形态）。
 const MAXIMAL_TOML: &str = r#"
 [server]
 listen_addr = "0.0.0.0:8877"
@@ -217,6 +217,8 @@ vault_backend = "mock"
 
 [credential.approval]
 block_wait = true
+lease_secs = 120
+lease_max_uses = 3
 
 [credential.authorization]
 ttl_secs = 3600
@@ -280,8 +282,8 @@ enabled = false
 block_wait = false
 "#;
 
-/// `FileConfig` 可声明键集（MAPPINGS 50 + 文件专属键根 3 = 53）。
-const EXPECTED_KEYS: [&str; 53] = [
+/// `FileConfig` 可声明键集（MAPPINGS 52 + 文件专属键根 3 = 55）。
+const EXPECTED_KEYS: [&str; 55] = [
     "server.surface_mode",
     "server",
     "admin.enabled",
@@ -297,6 +299,8 @@ const EXPECTED_KEYS: [&str; 53] = [
     "audit.hold_max_frames",
     "credential.default_decision",
     "credential.approval.block_wait",
+    "credential.approval.lease_secs",
+    "credential.approval.lease_max_uses",
     "credential.authorization.ttl_secs",
     "credential.vault_backend",
     "request_log.enabled",
@@ -360,6 +364,20 @@ fn file_config_valid_sample_parses() {
     assert_eq!(
         cfg.credential.as_ref().and_then(|s| s.vault_backend),
         Some(FileKeepassBackend::Mock)
+    );
+    assert_eq!(
+        cfg.credential
+            .as_ref()
+            .and_then(|s| s.approval.as_ref())
+            .and_then(|a| a.lease_secs),
+        Some(120)
+    );
+    assert_eq!(
+        cfg.credential
+            .as_ref()
+            .and_then(|s| s.approval.as_ref())
+            .and_then(|a| a.lease_max_uses),
+        Some(3)
     );
     assert_eq!(
         cfg.pii_scope.as_ref().and_then(|s| s.mode),
@@ -553,7 +571,7 @@ fn mapping_table_locked_to_schema_and_canonical_list() {
         .collect();
     mapping_keys.sort();
     assert_eq!(mapping_keys, expected, "封闭映射表键集须与规范清单逐项相等");
-    assert_eq!(MAPPINGS.len(), 50, "封闭映射表须恰 50 行");
+    assert_eq!(MAPPINGS.len(), 52, "封闭映射表须恰 52 行");
 
     let mut resolved_keys: Vec<String> = resolve_entries(&cfg)
         .expect("最大样例须可解析为条目")
@@ -904,6 +922,7 @@ fn session_alias_capacity_is_independent_of_max_conversations() {
 
 mod admin_polarity;
 mod bindings;
+mod credential_lease;
 mod docs_lockstep;
 mod env_read_surface;
 mod legacy_removed;

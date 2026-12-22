@@ -11,6 +11,7 @@ use {
             matrix::{self, CallerIdentity, Fact, MatrixBranch, TicketContext},
         },
         AppStateParts,
+        lease::LeaseKey,
         vault_ops::{self, query_keepass},
     },
     crate::{
@@ -20,7 +21,7 @@ use {
     std::{
         collections::HashMap,
         sync::{Mutex, OnceLock},
-        time::Duration,
+        time::{Duration, Instant},
     },
 };
 
@@ -65,6 +66,8 @@ pub(crate) struct CredentialApproval<'a> {
     pub key: &'a str,
     /// 调用方路径，仅 `authorization_expired` 票在批准后用它刷新授权窗口。
     pub caller_path: &'a str,
+    /// 调用方哈希；仅用于批准后签发精确作用域的短期租约。
+    pub caller_hash: &'a str,
     pub reason: &'a str,
     pub entry: &'a str,
     pub field: Option<&'a str>,
@@ -86,6 +89,7 @@ impl<'a> CredentialApproval<'a> {
         Self {
             key,
             caller_path,
+            caller_hash: "",
             reason,
             entry,
             field,
@@ -103,6 +107,11 @@ impl<'a> CredentialApproval<'a> {
 
     pub(crate) fn with_caller(mut self, caller: CallerIdentity<'a>) -> Self {
         self.caller = caller;
+        self
+    }
+
+    pub(crate) fn with_caller_hash(mut self, caller_hash: &'a str) -> Self {
+        self.caller_hash = caller_hash;
         self
     }
 
@@ -446,15 +455,80 @@ where
     }
 }
 
+/// 未注册审批首次批准且取库成功后签发短期租约；其他原因/未启用配置/
+/// 调用方标识缺失时不签发。
+fn maybe_issue_credential_lease(state: &impl AppStateParts, req: &CredentialApproval<'_>) {
+    if req.reason != "unenrolled_default_pending" {
+        return;
+    }
+    let cfg = state.config();
+    if cfg.credential_lease_secs == 0 || cfg.credential_lease_max_uses == 0 {
+        return;
+    }
+    let caller_path = req.caller_path.trim();
+    let caller_hash = req.caller_hash.trim();
+    if caller_path.is_empty() || caller_hash.is_empty() {
+        return;
+    }
+    let entry = req.entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    let field = req
+        .field
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .map(str::to_string);
+    let key = LeaseKey {
+        caller_path: caller_path.to_string(),
+        caller_hash: caller_hash.to_string(),
+        entry: entry.to_string(),
+        field,
+        use_token: req.use_token,
+    };
+    let issued = state
+        .approval_leases()
+        .lock()
+        .ok()
+        .is_some_and(|mut table| {
+            table.issue(
+                key,
+                Instant::now(),
+                cfg.credential_lease_secs,
+                cfg.credential_lease_max_uses,
+            )
+        });
+    if issued {
+        tracing::info!(
+            lease_secs = cfg.credential_lease_secs,
+            lease_max_uses = cfg.credential_lease_max_uses,
+            "未注册凭据审批通过，已签发短期租约"
+        );
+    }
+}
+
+/// 批准后统一动作：取库 → 到期续期 → 未注册成功取库时签发租约。
+/// 异步 `202` 与阻塞双模共用，保证签发时机与条件一致。
+async fn finish_approved_credential_query(
+    state: &impl AppStateParts,
+    req: &CredentialApproval<'_>,
+) -> Result<serde_json::Value> {
+    let outcome = query_keepass(state, req.entry, req.field, req.use_token).await;
+    if outcome.is_ok() {
+        if req.reason == AUTHORIZATION_EXPIRED_REASON {
+            vault_ops::renew_authorization(state, req.caller_path).await;
+        }
+        maybe_issue_credential_lease(state, req);
+    }
+    outcome
+}
+
 /// 异步 `202` 消费闭环（凭据路径）。入口先消费决策表——批准取凭据、
 /// 拒绝/超时 `403`；未决则复用既有票（不再建单），无记录方建单并 spawn 后台 waiter 落定。
 async fn approval_async_202(
     state: &(impl AppStateParts + Clone + Send + Sync + 'static),
     req: &CredentialApproval<'_>,
 ) -> Result<serde_json::Value> {
-    let renew = req.reason == AUTHORIZATION_EXPIRED_REASON;
-    let (entry, field, use_token, caller_path) =
-        (req.entry, req.field, req.use_token, req.caller_path);
     let ctx = req.ticket();
     approval_decision_closure(
         state,
@@ -465,13 +539,7 @@ async fn approval_async_202(
             auto_policy: AutoPolicy::Accept,
             branch: matrix::MatrixBranch::Credential,
         },
-        || async move {
-            let outcome = query_keepass(state, entry, field, use_token).await;
-            if renew && outcome.is_ok() {
-                vault_ops::renew_authorization(state, caller_path).await;
-            }
-            outcome
-        },
+        || finish_approved_credential_query(state, req),
     )
     .await
 }
@@ -486,13 +554,7 @@ async fn settle_approval(
 ) -> Result<serde_json::Value> {
     clear_terminal_pending(state, req.key, event_id).await;
     match decision {
-        Some(true) => {
-            let outcome = query_keepass(state, req.entry, req.field, req.use_token).await;
-            if req.reason == AUTHORIZATION_EXPIRED_REASON && outcome.is_ok() {
-                vault_ops::renew_authorization(state, req.caller_path).await;
-            }
-            outcome
-        }
+        Some(true) => finish_approved_credential_query(state, req).await,
         Some(false) => Err(VeilError::Auth {
             message: "凭据审批被拒绝".to_string(),
         }),

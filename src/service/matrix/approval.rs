@@ -251,7 +251,7 @@ impl MatrixApproval {
     }
 
     /// `lock` 全清：清空 pending 表并返回清掉的条目数。
-    /// 内存材料（口令缓存、KeePass 会话、PII 会话作用域）的清理归
+    /// 内存材料（口令缓存、KeePass 会话、PII 会话作用域、短期审批租约）的清理归
     /// [`super::GatewayCleanup::lock_cleanup`]，由调用方在同一序列内先行触发。
     pub async fn lock_clear_all(&self) -> usize {
         let mut guard = self.pending.lock().await;

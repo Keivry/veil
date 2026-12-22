@@ -91,10 +91,10 @@ KDBX 库在首次取用后整库快照常驻内存，运行期改密、增删条
 
 语义要点：
 
-- 全有或全无：解密成功后才原子替换快照；失败保留旧快照与旧 token 映射，不会先清空。
+- 全有或全无：解密成功后才原子替换快照；失败保留旧快照、旧 token 映射与旧短期审批租约，不会先清空。
 - 重载重新解析 `db_dir`，要求**恰一个** `.kdbx`（启动期多库按排序取末位，重载更严格：多个直接 `409` 且不加载）；零个 `503`；同名 `.key` 会重新读取，重命名或替换单个库文件受支持。
-- 成功即清空全部凭据 token 映射并推进代际：旧 token 不再还原，同一明文重查会得到新 token 且编号不复用（方案 B）。失败不清 token。
-- 重载**不**清理审批 pending、PII 会话作用域、会话别名表（这些只有 `lock` 清）。
+- 成功即清空全部凭据 token 映射、推进代际并清空全部短期审批租约：旧 token 不再还原，同一明文重查会得到新 token 且编号不复用（方案 B）；未注册调用方需重新审批。失败不清 token 与租约。成功响应仍仅 `ok`/`db_path`/`tokens_invalidated`/`elapsed_ms` 四字段。
+- 重载**不**清理审批 pending、PII 会话作用域、会话别名表（这些只有 `lock` 清）；成功时租约已清空，失败时保留。
 - 重载失败不发 Matrix 失败通知；`lock` 与重载竞争时重载在替换前放弃并返回 `409`，不会在 `lock` 之后复活快照。
 - 在途对话的响应可能收到字面 token（不再还原），客户端应重新查询凭据；条目被重查之前，其旧明文在请求侧不再被脱敏（与进程启动、`forget` 后一致）。
 
@@ -120,7 +120,7 @@ KDBX 库在首次取用后整库快照常驻内存，运行期改密、增删条
 
 上表即进程 env 的全部**读取面**（9 个具名变量），白名单之外的名字一律不读取、不生效。
 
-上表之外的概念**只由配置文件承载**：同名进程 env 置位不生效，其中列入迁移清单的项仅启动期告警、未列入者连告警都不产生。会话配置（`[session].headers` / `[session].alias_max_entries` / `[session].auto_idle_secs` / `[session].auto_max_entries`）为纯文件专属概念、无 env 名；两个已删除的会话规范 env 名属例外——非空置位即启动期 fail-closed 拒启动并指名替代文件键（现状说明见 `docs/engineering-reference.md` §1 例外④）。
+上表之外的概念**只由配置文件承载**：同名进程 env 置位不生效，其中列入迁移清单的项仅启动期告警、未列入者连告警都不产生。会话配置（`[session].headers` / `[session].alias_max_entries` / `[session].auto_idle_secs` / `[session].auto_max_entries`）与凭据审批租约（`[credential.approval].lease_secs` / `[credential.approval].lease_max_uses`）为纯文件专属概念、无 env 名；两个已删除的会话规范 env 名属例外——非空置位即启动期 fail-closed 拒启动并指名替代文件键（现状说明见 `docs/engineering-reference.md` §1 例外④）。
 
 五个密钥注入变量名（`MATRIX_ACCESS_TOKEN`、`OBSERVABILITY_ADMIN_TOKEN`、`VEILCTL_SECRET`、`VEILCTL_BINARY_HASH`、`PII_VALUE_SAMPLE_HMAC_KEY`）已冻结，不在改名之列。
 
@@ -142,6 +142,7 @@ KDBX 库在首次取用后整库快照常驻内存，运行期改密、增删条
 | `[llm.targets."<port>"].header_replace` / `.params.<proto>.replace` | 空 | **条件值替换**（文件专属，无 env 名）：仅当出站头值 / 请求体顶层标量**精确等于** `from`（类型与大小写敏感）时改为 `to`；缺失或不匹配即 no-op，不注入、不级联；`models` 精确门控（省略为全模型）；`to` 为字面值（不做 `$` 插值）。**合并模式**（`override_existing = false`）与此类规则并存会拒启动；规则值不得为 `__PII_*__` 形态，且因在脱敏后执行而不得依赖 PII 明文。详见 `docs/engineering-reference.md` §1「[llm.targets] 上游覆盖」 |
 | `[credential].default_decision`（env 名 `AUTO_APPROVE`） | `allow` | 未声明 `allow_mode` 的条目取用时的缺省裁决：`allow` / `deny` / `pending` |
 | `[credential.authorization].ttl_secs`（env 名 `AUTHORIZATION_TTL_SECS`） | `0` | 授权窗口（秒）；`0` = 无期限；非 0 时到期转审批 |
+| `[credential.approval].lease_secs` / `.lease_max_uses` | `0` / `8` | 未注册审批短期租约（文件专属，无 env 名）：`0` = 禁用，启用后仅未注册审批 `✅` 且成功取库后生效；最多次数须 ≥1；租约命中仍受 `2s` 限流 |
 | `[request_log].enabled` / `[request_log].retention_days` | `true` / `7` | 逐请求落 `llm_requests` 表；天数 `0` = 不清理（文件专属，无 env 名） |
 | `[redaction].enabled` | `true` | 脱敏总开关 |
 | `[pii_scope].mode` | `"request"` | 逐请求隔离；`"conversation"` 启用有界的会话级关联 |
@@ -154,6 +155,17 @@ KDBX 库在首次取用后整库快照常驻内存，运行期改密、增删条
 | `[audit].approval_whitelist` | 空（不过滤） | 审批人 MXID 列表（精确匹配）；空白名单＝房间内任意成员可审批，Matrix 面启用时启动期打印不可被 `RUST_LOG` 抑制的告警；生产部署必须显式配置；同时约束 `lock`/`status`/`forget` 文本指令（非成员静默丢弃） |
 
 紧急吊销 `POST /revoke/emergency` 必须携带 `X-Admin-Token: $OBSERVABILITY_ADMIN_TOKEN`（或 body `admin_token`）；无有效 token 时须通过三因子（body `auth` + `secret`），不成立返回 `401`/`403` 且不建审批单。
+
+### 短期凭据审批租约（可选）
+
+未注册调用方默认每次取用凭据都需 Matrix 审批。`[credential.approval].lease_secs` 与 `.lease_max_uses` 可开启**进程内存**短期租约（文件专属，无 env 名，`lease_secs = 0` 默认关闭）：
+
+- **签发**：仅当 `lease_secs > 0`，且未注册调用方（`unenrolled_default_pending`）经 Matrix `✅` 批准并成功取库后签发；拒绝、超时、取库失败与 `hash_mismatch`/`auto_approve_none`/`authorization_expired` 均不签发。
+- **作用域**：精确绑定 `(caller_path, caller_hash, entry, field, use_token)`；任一维度不同（含整条目 vs 具体字段、token vs 原值）不命中，按正常流程重新审批。
+- **命中**：有效租约直接返回凭据，不建审批票、不进入 `202` 轮询或 `block_wait` 阻塞；租约只免审批，**不免 `2s` 调用方限流**，窗口内仍返回 `429` 且不消耗租约次数。`lease_max_uses`（默认 `8`，须 `>= 1`）与有效期先到者失效；状态按每次命中扣减，命中不续期 TTL，只有再次审批成功会刷新；取库失败已扣次数不返还。租约不绕过三因子、`AUTO_APPROVE=false`/`deny`、`hash_mismatch`、`authorization_expired`、`surface_mode = llm_only` 或终端直调拒绝；也不适用于注册/命令/吊销/哈希变更。
+- **生命周期**：仅内存，有界 `4096` 条、过期惰性清扫、满表驱逐最早过期条目，进程重启即全部丢失；`lock`/`forget`/成功的 KeePass 热重载清空全部，`revoke`/`revoke/emergency` 与哈希变更禁用按调用方清除，租约不跨实例共享。`lock`/`forget` 回执报告真实租约清理条数。
+- **票面**：启用租约时 Credential 审批票面增加「免审租约：{lease_secs}s / 最多 {lease_max_uses} 次」事实行；不新增 reaction，Credential 的 `♾️` 仍不受理。
+- **观测**：`/_admin/metrics` 与 SSE `metrics` 快照顶层提供 `credential_lease_table_size`、`credential_lease_granted_total`、`credential_lease_hit_total`；空窗值为 `0`，租约表锁不可用/中毒时三键降级 `0` 且不影响其余指标，不暴露调用方哈希、路径、条目、字段、明文或 token 原值。
 
 ### 配置文件（可选）
 
@@ -209,7 +221,7 @@ CommandCode-Session-Id = "$conversation-auto"
 
 **日志默认打到 stderr，级别 `warn`；stdout 无输出。** `RUST_LOG` 控制级别与按目标过滤（如 `RUST_LOG=info ./target/release/veil`），非法指令不拒启动、回退默认并在 stderr 说明一行。两类诊断不受 `RUST_LOG` 影响（`off` 也照打）：进程终止类（启动校验失败、端口被占用、TPM 门禁不通过、`serve` 异常退出）与安全配置警告。
 
-持久观测面四个：`[storage].data_dir` 下的 `metrics.sqlite`（指标 60 秒周期落盘；同库另有 `llm_requests` 逐请求表，2 秒批量写、默认保留 7 天）、`audit.log`（仅 `[audit].mode != "off"` 才写，`0600`）、`/_admin/requests`（逐请求明细，默认 50 条一页、上限 200）、`/_admin/*`（其余管理面，带 `X-Admin-Token` 头请求）。控制台 `/_admin/` 的分区导航为六项，末项「LLM 请求」消费同一份记录。想确认脱敏是否生效，看 `audit.log` 或订阅 `/_admin/events/stream`，两处都是脱敏后内容。想看审批 `202` 的受理日志行，用 `RUST_LOG=warn,veil::error=debug`；默认 `warn` 级别下 202 行是 `debug`、看不到。别只写 `veil::error=debug`，那会连带关掉 `veil::router` 的 ERROR span，行里就没 `request_id`/`method`/`route` 可定位了。常见现象：配置文件非法值/未知键/权限不合规启动即退、stderr 指明原因；KeePass 缺 `.kdbx` 只打 warn、凭据接口 503、LLM 代理不受影响；Matrix 连不上进程照常运行。
+持久观测面四个：`[storage].data_dir` 下的 `metrics.sqlite`（指标 60 秒周期落盘；同库另有 `llm_requests` 逐请求表，2 秒批量写、默认保留 7 天）、`audit.log`（仅 `[audit].mode != "off"` 才写，`0600`）、`/_admin/requests`（逐请求明细，默认 50 条一页、上限 200）、`/_admin/*`（其余管理面，带 `X-Admin-Token` 头请求；`/_admin/metrics` 与 SSE 快照另含短期审批租约三指标键，空窗 `0`、锁不可用降级 `0`）。控制台 `/_admin/` 的分区导航为六项，末项「LLM 请求」消费同一份记录。想确认脱敏是否生效，看 `audit.log` 或订阅 `/_admin/events/stream`，两处都是脱敏后内容。想看审批 `202` 的受理日志行，用 `RUST_LOG=warn,veil::error=debug`；默认 `warn` 级别下 202 行是 `debug`、看不到。别只写 `veil::error=debug`，那会连带关掉 `veil::router` 的 ERROR span，行里就没 `request_id`/`method`/`route` 可定位了。常见现象：配置文件非法值/未知键/权限不合规启动即退、stderr 指明原因；KeePass 缺 `.kdbx` 只打 warn、凭据接口 503、LLM 代理不受影响；Matrix 连不上进程照常运行。
 
 ## 文档导航
 

@@ -112,9 +112,9 @@ impl GatewayCleanup for RecordingCleanup {
         LockCleanupReport::default()
     }
 
-    fn forget_cleanup(&self) -> usize {
+    fn forget_cleanup(&self) -> veil::service::matrix::ForgetCleanupReport {
         self.forget_cleanup_calls.fetch_add(1, Ordering::SeqCst);
-        0
+        veil::service::matrix::ForgetCleanupReport::default()
     }
 }
 
