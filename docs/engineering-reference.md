@@ -1386,7 +1386,8 @@ MUST NOT 声称已实现或已验证。残余限制（三项）：① 网关**�
   `response.in_progress`/`response.output_item.added`、Chat 仅带 `role` 的增量）与
   signature/citation/工具参数增量一律不定格，否则 TTFT 退化为首字节时延。
 - 推理 token 视同生成 token（`completion_tokens` 含推理）：Chat `delta.reasoning_content`/
-  `reasoning`、Anthropic `thinking_delta`、Responses `response.reasoning_text.delta` 均定格。
+  `reasoning`、Anthropic `thinking_delta`、Responses `response.reasoning_text.delta`/
+  `response.reasoning_summary_text.delta` 均定格。
 - `tps = completion_tokens / ((latency_ms - ttft_ms)/1000)`，窗口 `[首个生成 token .. 流结束]`，
   分子为全部生成 token，两端口径自洽。
 - **非流请求恒为 `null`**：响应体一次性读完、无逐 token 时间轴；若拿整体生成耗时当 TTFT，

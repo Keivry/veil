@@ -117,6 +117,10 @@ async fn synth_flush_without_content_leaves_ttft_unset() {
 
 /// 跑一条 Chat SSE 流并取回唯一落库行（`ttft_ms`/`tps` 是行的派生字段）。
 async fn only_row_after_stream(sse: &[u8]) -> RequestRow {
+    only_row_after_stream_with_protocol(Protocol::Chat, sse).await
+}
+
+async fn only_row_after_stream_with_protocol(protocol: Protocol, sse: &[u8]) -> RequestRow {
     let path = std::env::temp_dir().join(format!(
         "veil-ttft-{}-{}.sqlite",
         std::process::id(),
@@ -128,13 +132,13 @@ async fn only_row_after_stream(sse: &[u8]) -> RequestRow {
     let _ = std::fs::remove_file(&path);
     let log = Arc::new(RequestLog::new(path.clone(), true, 0));
     let (scope, vault, detector) = fresh_arcs();
-    let mut ctx = pump_ctx(Protocol::Chat, scope, vault, detector);
+    let mut ctx = pump_ctx(protocol, scope, vault, detector);
     let lifecycle = Arc::new(StreamLifecycle::new());
     ctx.stream_log = Some(StreamLog {
         guard: log.stream_guard_with_lifecycle(
             RequestTrace::new(
                 "req-ttft".to_string(),
-                Protocol::Chat,
+                protocol,
                 None,
                 false,
                 Instant::now(),
@@ -253,4 +257,46 @@ async fn single_content_token_stream_still_settles_ttft() {
         ),
         "tps 须与 (completion_tokens, latency, ttft) 公式一致: {row:?}"
     );
+}
+
+#[tokio::test]
+async fn responses_reasoning_summary_delta_settles_ttft() {
+    // 缺陷回归：opencode deepseek-v4.1-flash 的 Responses 工具调用流先输出
+    // `response.reasoning_summary_text.delta`（推理 summary），随后只输出
+    // `response.function_call_arguments.delta`，没有 `output_text.delta`。
+    // 推理 token 视同生成 token，summary 增量须定格 TTFT/TPS。
+    let sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"},\"sequence_number\":0}\n\n",
+        "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"The user asks\",\"sequence_number\":4}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"expr\\\": \\\"2+2\\\"}\",\"sequence_number\":11}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":37,\"output_tokens\":98,\"total_tokens\":135}},\"sequence_number\":12}\n\n"
+    );
+    let row = only_row_after_stream_with_protocol(Protocol::Responses, sse.as_bytes()).await;
+    assert_eq!(row.protocol, "responses", "协议须为 responses: {row:?}");
+    assert!(
+        row.ttft_ms.is_some(),
+        "reasoning_summary_text.delta 承载推理 token，须定格 TTFT: {row:?}"
+    );
+    assert_eq!(
+        row.tps,
+        crate::service::request_log::tokens_per_sec(
+            row.completion_tokens,
+            row.latency_ms,
+            row.ttft_ms
+        ),
+        "tps 须与 (completion_tokens, latency, ttft) 公式一致: {row:?}"
+    );
+}
+
+#[tokio::test]
+async fn responses_tool_args_only_does_not_set_ttft() {
+    // 对照：无任何生成 token 文本（仅工具参数增量）时 TTFT/TPS 仍为 None。
+    let sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"status\":\"in_progress\"},\"sequence_number\":0}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"expr\\\": \\\"2+2\\\"}\",\"sequence_number\":11}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":37,\"output_tokens\":54,\"total_tokens\":91}},\"sequence_number\":12}\n\n"
+    );
+    let row = only_row_after_stream_with_protocol(Protocol::Responses, sse.as_bytes()).await;
+    assert_eq!(row.ttft_ms, None, "纯工具参数流不得定格 TTFT: {row:?}");
+    assert_eq!(row.tps, None, "ttft 不可测时 tps 须为 None: {row:?}");
 }

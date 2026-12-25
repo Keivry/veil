@@ -69,7 +69,8 @@ impl TtftTracker {
 /// 否则 50ms 的流头会把真实 2s 的首 token 时延抹掉。
 ///
 /// 推理 token 同样是**生成 token**（`completion_tokens` 含推理），故 Chat 的
-/// `delta.reasoning_content`/`delta.reasoning` 与 Anthropic 的 `thinking_delta`
+/// `delta.reasoning_content`/`delta.reasoning`、Anthropic 的 `thinking_delta`
+/// 与 Responses 的 `response.reasoning_text.delta`/`response.reasoning_summary_text.delta`
 /// 均计入，与 TPS 窗口口径一致（见 `service::request_log::store::tokens_per_sec`）。
 /// 工具调用参数增量不是可见输出 token，不计（纯工具调用流 TTFT 为 `None`）。
 pub(super) fn carries_output_token(protocol: Protocol, v: &Value) -> bool {
@@ -120,7 +121,8 @@ fn anthropic_carries_token(v: &Value) -> bool {
 }
 
 /// Responses：`response.output_text.delta` / `response.reasoning_text.delta` /
-/// `response.refusal.delta` 且 `delta` 为非空字符串。
+/// `response.reasoning_summary_text.delta` / `response.refusal.delta` 且 `delta`
+/// 为非空字符串。
 ///
 /// `response.created`/`response.in_progress`/`response.output_item.added` 等
 /// 生命周期帧与 `response.function_call_arguments.delta`（工具参数）不计。
@@ -129,6 +131,7 @@ fn responses_carries_token(v: &Value) -> bool {
         Some(
             "response.output_text.delta"
             | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
             | "response.refusal.delta",
         ) => non_empty_str(v.get("delta")),
         _ => false,
@@ -223,6 +226,7 @@ mod tests {
         for frame in [
             json!({"type":"response.output_text.delta","sequence_number":1,"delta":"hi"}),
             json!({"type":"response.reasoning_text.delta","sequence_number":1,"delta":"想"}),
+            json!({"type":"response.reasoning_summary_text.delta","sequence_number":1,"delta":"想"}),
             json!({"type":"response.refusal.delta","sequence_number":1,"delta":"不能"}),
         ] {
             assert!(
